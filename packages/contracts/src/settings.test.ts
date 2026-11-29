@@ -60,7 +60,9 @@ describe("MCP server names", () => {
       });
       const encoded = encodeServerSettings(settings);
       expect(encoded.mcpServers).toEqual(mcpServers);
-      expect(encoded.projectSettingsOverrides?.["synthetic-project"]?.mcpServers).toEqual(mcpServers);
+      expect(encoded.projectSettingsOverrides?.["synthetic-project"]?.mcpServers).toEqual(
+        mcpServers,
+      );
     }
     const distinct = { Synthetic_HQ: config, synthetic_hq: config };
     expect(decodeServerSettingsPatch({ mcpServers: distinct }).mcpServers).toEqual(distinct);
