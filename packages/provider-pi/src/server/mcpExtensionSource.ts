@@ -8,6 +8,7 @@ export const T3_MCP_URL_ENV = "T3_MCP_URL";
 export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
 export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
+export const T3_PI_MCP_SERVERS_ENV = "T3_PI_MCP_SERVERS";
 export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
 
 // These tools trigger file-change approvals, bypassed by Auto-accept edits.
@@ -24,6 +25,7 @@ const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
+const SERVERS_ENV = ${JSON.stringify(T3_PI_MCP_SERVERS_ENV)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
 const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
@@ -52,6 +54,60 @@ type McpTool = {
 function env(name: string): string | undefined {
   const value = process.env[name];
   return value && value.length > 0 ? value : undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  return isRecord(value) && Object.values(value).every((item) => typeof item === "string");
+}
+
+function injectedServers(raw: string): Array<{ name: string; config: Parameters<ExtensionAPI["registerMcpServer"]>[1] }> {
+  const decoded: unknown = JSON.parse(raw);
+  if (!Array.isArray(decoded)) throw new Error("Invalid external MCP catalog");
+  return decoded.map((entry: unknown) => {
+    if (!isRecord(entry) || typeof entry.name !== "string" ||
+      !/^[A-Za-z][A-Za-z0-9_-]{0,47}$/.test(entry.name) || !isRecord(entry.config))
+      throw new Error("Invalid external MCP catalog");
+    const config = entry.config;
+    if (typeof config.url === "string" && isStringRecord(config.headers))
+      return { name: entry.name, config: { url: config.url, headers: config.headers } };
+    if (typeof config.command === "string" && Array.isArray(config.args) &&
+      config.args.every((arg: unknown) => typeof arg === "string") && isStringRecord(config.env))
+      return { name: entry.name, config: { command: config.command, args: config.args, env: config.env } };
+    throw new Error("Invalid external MCP catalog");
+  });
+}
+
+function registerExternalServers(pi: ExtensionAPI): string[] {
+  const raw = env(SERVERS_ENV);
+  if (raw === undefined) return [];
+  const warnings: string[] = [];
+  try {
+    const servers = injectedServers(raw);
+    if (servers.length > 0 && !("registerMcpServer" in pi && typeof pi.registerMcpServer === "function"))
+      return ["External MCP servers need Pi 0.99.0 or newer with the native MCP extension enabled."];
+    for (const { name, config } of servers) {
+      const namespace = name.replace(/-/g, "_").toLowerCase();
+      if (namespace === "t3_code" || namespace === "t3_code_direct") {
+        warnings.push("External MCP server " + name + " conflicts with T3 Code's reserved namespace.");
+        continue;
+      }
+      try {
+        // Native registration enforces extension ownership and namespace collisions;
+        // native mcp.json (even a disabled entry) retains precedence. Never write it.
+        pi.registerMcpServer(name, config);
+      } catch {
+        // Native errors can include config details; never forward resolved secrets.
+        warnings.push("External MCP server " + name + " could not be registered; check its configuration and namespace ownership in Pi.");
+      }
+    }
+  } catch {
+    warnings.push("External MCP catalog is invalid; reopen the T3 Code session.");
+  }
+  return warnings;
 }
 
 function runtimeMode(): RuntimeMode {
@@ -414,10 +470,16 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     }
   });
 
+  // Session-only native registrations are rebuilt on every extension load.
+  const catalogWarnings = registerExternalServers(pi);
+  const notifyCatalogWarnings = (ctx: Pick<ExtensionContext, "ui">) => {
+    for (const warning of catalogWarnings) ctx.ui.notify(warning, "warning");
+  };
   const endpoint = env(URL_ENV);
   const token = env(TOKEN_ENV);
   if (endpoint === undefined || token === undefined) {
     pi.on("session_start", async (_event, ctx) => {
+      notifyCatalogWarnings(ctx);
       ctx.ui.notify(
         "t3-code MCP unavailable: T3_MCP_URL or T3_MCP_BEARER_TOKEN is missing.",
         "warning",
@@ -577,6 +639,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   pi.on("session_tree", (_event, ctx) => reconcileDiscovery(ctx));
   pi.on("model_select", (_event, ctx) => reconcileDiscovery(ctx));
   pi.on("session_start", async (_event, ctx) => {
+    notifyCatalogWarnings(ctx);
     reconcileDiscovery(ctx);
     try {
       await ensureStarted();

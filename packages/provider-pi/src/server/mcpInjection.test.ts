@@ -6,6 +6,7 @@ import {
   T3_MCP_URL_ENV,
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
+  T3_PI_MCP_SERVERS_ENV,
 } from "./mcpExtensionSource.ts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -42,7 +43,34 @@ describe("pi T3 MCP injection", () => {
     const launch = buildPiRpcLaunch({
       launchArgs: resolvedArgs.args,
       environment: { PATH: "/usr/bin" },
-      mcpSession,
+      mcpSession: {
+        ...mcpSession,
+        tools: {
+          servers: [
+            {
+              name: "HQ_test_Preview",
+              transport: {
+                type: "http",
+                url: "https://mcp.example.test/preview",
+                headers: [
+                  { name: "X-Test", value: "!literal-${NOT_A_REFERENCE}-$!", sensitive: true },
+                ],
+              },
+            },
+            {
+              name: "Local_Tools",
+              transport: {
+                type: "stdio",
+                command: "synthetic-mcp",
+                args: ["--label", "synthetic"],
+                env: [{ name: "TEST_VALUE", value: "!literal-$HOME-$$", sensitive: true }],
+              },
+            },
+          ],
+          disabledSkills: [],
+          fingerprint: "synthetic",
+        },
+      },
       extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
       runtimeMode: "approval-required",
     });
@@ -70,6 +98,23 @@ describe("pi T3 MCP injection", () => {
     assert.equal(launch.env[T3_MCP_BEARER_ENV], "secret-pi-token");
     assert.equal(launch.env[T3_PI_RUNTIME_MODE_ENV], "approval-required");
     assert.equal(launch.env[T3_PI_MCP_EXTENSION_PATH_ENV], "/tmp/cache/pi-t3-mcp-extension.ts");
+    assert.deepEqual(JSON.parse(launch.env[T3_PI_MCP_SERVERS_ENV] ?? "null"), [
+      {
+        name: "HQ_test_Preview",
+        config: {
+          url: "https://mcp.example.test/preview",
+          headers: { "X-Test": "$!literal-$${NOT_A_REFERENCE}-$$!" },
+        },
+      },
+      {
+        name: "Local_Tools",
+        config: {
+          command: "synthetic-mcp",
+          args: ["--label", "synthetic"],
+          env: { TEST_VALUE: "$!literal-$$HOME-$$$$" },
+        },
+      },
+    ]);
 
     const permissionOnly = buildPiRpcLaunch({
       launchArgs: [],
@@ -77,6 +122,7 @@ describe("pi T3 MCP injection", () => {
         [T3_MCP_URL_ENV]: "http://127.0.0.1:9999/stale",
         [T3_MCP_BEARER_ENV]: "stale-token",
         [T3_PI_MCP_EXTENSION_PATH_ENV]: "/stale/extension.ts",
+        [T3_PI_MCP_SERVERS_ENV]: "stale external credentials",
       },
       mcpSession: undefined,
       extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
@@ -90,6 +136,7 @@ describe("pi T3 MCP injection", () => {
     ]);
     assert.isUndefined(permissionOnly.env[T3_MCP_URL_ENV]);
     assert.isUndefined(permissionOnly.env[T3_MCP_BEARER_ENV]);
+    assert.isUndefined(permissionOnly.env[T3_PI_MCP_SERVERS_ENV]);
     assert.equal(permissionOnly.env[T3_PI_RUNTIME_MODE_ENV], "auto-accept-edits");
     assert.equal(
       permissionOnly.env[T3_PI_MCP_EXTENSION_PATH_ENV],
@@ -127,6 +174,16 @@ describe("pi T3 MCP injection", () => {
       "--no-extensions",
       "--no-tools",
     ]);
+    assert.isUndefined(launch.env[T3_PI_MCP_SERVERS_ENV]);
+    const toolsOff = buildPiRpcLaunch({
+      launchArgs: [],
+      environment: { [T3_PI_MCP_SERVERS_ENV]: "inherited external credentials" },
+      mcpSession,
+      extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
+      disableTools: true,
+    });
+    assert.isUndefined(toolsOff.env[T3_PI_MCP_SERVERS_ENV]);
+    assert.equal(toolsOff.env[T3_MCP_URL_ENV], mcpSession.endpoint);
     const alreadyOffline = buildPiRpcLaunch({
       launchArgs: ["--offline"],
       environment: {},

@@ -219,6 +219,105 @@ describe("Pi MCP tool results", () => {
 });
 
 describe("Pi MCP tool exposure", () => {
+  it("registers the resolved external catalog with native ownership and legacy capability checks", async () => {
+    const externalServers = JSON.stringify([
+      {
+        name: "HQ_test_Preview",
+        config: {
+          url: "https://mcp.example.test/preview",
+          headers: { "X-Test": "$!literal-$${NOT_A_REFERENCE}" },
+        },
+      },
+      {
+        name: "Local_Tools",
+        config: {
+          command: "synthetic-mcp",
+          args: ["--label", "synthetic"],
+          env: { TEST_VALUE: "$$literal" },
+        },
+      },
+      { name: "Local-Tools", config: { command: "must-not-replace", args: [], env: {} } },
+      { name: "t3_code", config: { url: "https://must-not-replace.example.test", headers: {} } },
+      { name: "Other_Owner", config: { command: "must-not-replace", args: [], env: {} } },
+    ]);
+    const bridge = await loadMcpBridge({
+      modern: true,
+      externalServers,
+      existingServers: [
+        {
+          name: "Other_Owner",
+          config: { command: "original" },
+          extensionPath: "/fixture/other.ts",
+        },
+      ],
+    });
+    assert.deepEqual(bridge.servers, JSON.parse(externalServers).slice(0, 2));
+    const notices: string[] = [];
+    await bridge.handlers.get("session_start")?.(
+      { systemPrompt: "" },
+      {
+        ui: {
+          notify: (message) => {
+            notices.push(message);
+          },
+        },
+      },
+    );
+    assert.isTrue(notices.some((message) => message.includes("Local-Tools")));
+    assert.isTrue(notices.some((message) => message.includes("t3_code")));
+    assert.isTrue(notices.some((message) => message.includes("Other_Owner")));
+    assert.isFalse(notices.join(" ").includes("must-not-replace"));
+    const reopened = await loadMcpBridge({ modern: true, externalServers: "[]" });
+    assert.equal(reopened.servers.length, 0);
+    const legacy = await loadMcpBridge({ externalServers });
+    const legacyNotices: string[] = [];
+    await legacy.handlers.get("session_start")?.(
+      { systemPrompt: "" },
+      {
+        ui: {
+          notify: (message) => {
+            legacyNotices.push(message);
+          },
+        },
+      },
+    );
+    assert.equal(legacy.servers.length, 0);
+    assert.isTrue(legacyNotices.some((message) => message.includes("0.99.0")));
+    assert.isTrue(legacy.tools.some((tool) => tool.name === "mcp__t3-code__task_status"));
+    const reloaded = await loadMcpBridge({
+      modern: true,
+      externalServers: JSON.stringify(JSON.parse(externalServers).slice(0, 2)),
+      existingServers: [
+        {
+          name: "HQ_test_Preview",
+          config: { url: "https://old.example.test" },
+          extensionPath: "/fixture/pi-t3-extension.ts",
+        },
+      ],
+    });
+    assert.deepEqual(reloaded.servers, JSON.parse(externalServers).slice(0, 2));
+    for (const malformed of [
+      "not-json",
+      "{}",
+      JSON.stringify([{ name: "Invalid", config: { command: "sensitive-invalid-config" } }]),
+    ]) {
+      const invalid = await loadMcpBridge({ modern: true, externalServers: malformed });
+      const invalidNotices: string[] = [];
+      await invalid.handlers.get("session_start")?.(
+        { systemPrompt: "" },
+        {
+          ui: {
+            notify: (message) => {
+              invalidNotices.push(message);
+            },
+          },
+        },
+      );
+      assert.equal(invalid.servers.length, 0);
+      assert.isTrue(invalidNotices.some((message) => message.includes("catalog is invalid")));
+      assert.isFalse(invalidNotices.join(" ").includes("sensitive-invalid-config"));
+    }
+  });
   const discoveryContext = {
     model: { api: "anthropic-messages" },
     ui: { notify: () => undefined },

@@ -1,4 +1,5 @@
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
+import { mcpServerVariableRecord } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
@@ -10,6 +11,7 @@ import {
   T3_MCP_URL_ENV,
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
+  T3_PI_MCP_SERVERS_ENV,
 } from "./mcpExtensionSource.ts";
 
 const RESERVED_PI_LAUNCH_ARGUMENTS = new Set([
@@ -163,6 +165,17 @@ function bearerTokenFromAuthorizationHeader(header: string): string {
   return header.startsWith("Bearer ") ? header.slice("Bearer ".length) : header;
 }
 
+// Pi resolves env/header expressions itself. T3's resolved values are literals,
+// including a leading ! (a shell command in native config) and any $ references.
+function piLiteralVariables(variables: Parameters<typeof mcpServerVariableRecord>[0]) {
+  return Object.fromEntries(
+    Object.entries(mcpServerVariableRecord(variables)).map(([name, value]) => {
+      const escaped = value.replace(/\$/g, () => "$$");
+      return [name, escaped.startsWith("!") ? `$${escaped}` : escaped];
+    }),
+  );
+}
+
 function normalizedPiPath(value: string): string {
   return value.replace(/\\/g, "/").replace(/\/+$/, "");
 }
@@ -297,6 +310,7 @@ export function buildPiRpcLaunch(input: {
   delete environment[T3_MCP_URL_ENV];
   delete environment[T3_MCP_BEARER_ENV];
   delete environment[T3_PI_MCP_EXTENSION_PATH_ENV];
+  delete environment[T3_PI_MCP_SERVERS_ENV];
 
   return {
     args,
@@ -317,6 +331,23 @@ export function buildPiRpcLaunch(input: {
             [T3_MCP_BEARER_ENV]: bearerTokenFromAuthorizationHeader(
               input.mcpSession.authorizationHeader,
             ),
+            ...(input.disableTools !== true
+              ? {
+                  [T3_PI_MCP_SERVERS_ENV]: JSON.stringify(
+                    (input.mcpSession.tools?.servers ?? []).map(({ name, transport }) => ({
+                      name,
+                      config:
+                        transport.type === "stdio"
+                          ? {
+                              command: transport.command,
+                              args: [...transport.args],
+                              env: piLiteralVariables(transport.env),
+                            }
+                          : { url: transport.url, headers: piLiteralVariables(transport.headers) },
+                    })),
+                  ),
+                }
+              : {}),
           }
         : {}),
     },
