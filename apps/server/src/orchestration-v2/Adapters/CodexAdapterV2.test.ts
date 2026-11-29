@@ -3327,10 +3327,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         tools: {
           servers: [
             {
-              name: "linear",
+              name: "Synthetic_HQ",
               transport: {
                 type: "http",
-                url: "https://mcp.linear.app/mcp",
+                url: "https://mcp.example.test/synthetic",
                 headers: [{ name: "Authorization", value: "Bearer lin", sensitive: true }],
               },
             },
@@ -3378,10 +3378,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       );
       const config = requests[0]?.config ?? {};
       // One key per server, so launch-argument servers survive like with t3-code.
-      assert.deepEqual(config["mcp_servers.linear"], {
-        url: "https://mcp.linear.app/mcp",
+      assert.deepEqual(config["mcp_servers.Synthetic_HQ"], {
+        url: "https://mcp.example.test/synthetic",
         http_headers: { Authorization: "Bearer lin" },
       });
+      assert.isUndefined(config["mcp_servers.synthetic_hq"]);
       assert.isUndefined(config.mcp_servers);
       assert.deepEqual(config.skills, { config: [{ name: "grill-me", enabled: false }] });
     }).pipe(

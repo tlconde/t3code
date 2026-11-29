@@ -189,9 +189,9 @@ it.effect("t3_mcp_server_update saves a secretRef as a secret and never shows it
     const toolkit = yield* EnvironmentToolkit;
     const result = yield* toolkit
       .handle("t3_mcp_server_update", {
-        name: "linear",
+        name: "Synthetic_HQ",
         server: {
-          url: "https://mcp.linear.app/mcp",
+          url: "https://mcp.example.test/synthetic",
           headers: {
             Authorization: { secretRef: ref, prefix: "Bearer " },
             "X-Team": "${LINEAR_TEAM}",
@@ -200,9 +200,9 @@ it.effect("t3_mcp_server_update saves a secretRef as a secret and never shows it
       })
       .pipe(Stream.unwrap, Stream.runCollect);
 
-    expect(saved?.mcpServers?.linear?.transport).toEqual({
+    expect(saved?.mcpServers?.Synthetic_HQ?.transport).toEqual({
       type: "http",
-      url: "https://mcp.linear.app/mcp",
+      url: "https://mcp.example.test/synthetic",
       headers: [
         { name: "Authorization", value: "Bearer lin-secret", sensitive: true },
         { name: "X-Team", value: "${LINEAR_TEAM}", sensitive: false },
@@ -210,9 +210,9 @@ it.effect("t3_mcp_server_update saves a secretRef as a secret and never shows it
     });
     expect(result.at(-1)?.result).toEqual({
       servers: {
-        linear: {
+        Synthetic_HQ: {
           enabled: true,
-          url: "https://mcp.linear.app/mcp",
+          url: "https://mcp.example.test/synthetic",
           headers: { Authorization: { stored: true }, "X-Team": "${LINEAR_TEAM}" },
         },
       },
@@ -230,7 +230,7 @@ it.effect("t3_mcp_server_update saves a secretRef as a secret and never shows it
                 saved = patch;
                 return {
                   ...DEFAULT_SERVER_SETTINGS,
-                  mcpServers: { linear: patch.mcpServers!.linear! },
+                  mcpServers: { Synthetic_HQ: patch.mcpServers!.Synthetic_HQ! },
                 };
               }),
           }),
@@ -292,10 +292,14 @@ it.effect("t3_mcp_server_update with projectId switches the environment's server
   return Effect.gen(function* () {
     const toolkit = yield* EnvironmentToolkit;
     const result = yield* toolkit
-      .handle("t3_mcp_server_update", { projectId, name: "docs", server: { enabled: false } })
+      .handle("t3_mcp_server_update", {
+        projectId,
+        name: "Synthetic_Project",
+        server: { enabled: false },
+      })
       .pipe(Stream.unwrap, Stream.runCollect);
 
-    expect(saved).toEqual([projectId, "docs", { enabled: false }]);
+    expect(saved).toEqual([projectId, "Synthetic_Project", { enabled: false }]);
     expect(result.at(-1)?.result).toEqual({
       servers: {
         linear: {
@@ -303,7 +307,7 @@ it.effect("t3_mcp_server_update with projectId switches the environment's server
           url: "https://mcp.linear.app/mcp",
           headers: { Authorization: { stored: true } },
         },
-        docs: { enabled: false },
+        Synthetic_Project: { enabled: false },
       },
     });
   }).pipe(
@@ -315,7 +319,7 @@ it.effect("t3_mcp_server_update with projectId switches the environment's server
             settings: {
               ...DEFAULT_SERVER_SETTINGS,
               mcpServers: {
-                docs: {
+                Synthetic_Project: {
                   enabled: true,
                   transport: { type: "stdio", command: "docs-mcp", args: [], env: [] },
                 },

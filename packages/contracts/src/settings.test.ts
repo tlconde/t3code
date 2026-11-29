@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
+import { McpServerName } from "./agentTools.ts";
 
 import { type CommandId, ProjectId } from "./baseSchemas.ts";
 import {
@@ -42,6 +43,51 @@ const decodeClientServerSettingsPatch = Schema.decodeUnknownSync(ClientServerSet
 const encodeServerSettings = Schema.encodeSync(ServerSettings);
 const encodeServerSettingsPatch = Schema.encodeSync(ServerSettingsPatch);
 const decodeClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
+
+describe("MCP server names", () => {
+  const config = {
+    enabled: true,
+    transport: { type: "http", url: "https://mcp.example.test/synthetic", headers: [] },
+  } as const;
+
+  it("preserves case through settings, patches and project overrides", () => {
+    for (const name of ["synthetic_hq", "Synthetic_HQ", `A${"b".repeat(47)}`]) {
+      const mcpServers = { [name]: config };
+      expect(decodeServerSettingsPatch({ mcpServers })).toEqual({ mcpServers });
+      const settings = decodeServerSettings({
+        mcpServers,
+        projectSettingsOverrides: { "synthetic-project": { mcpServers } },
+      });
+      const encoded = encodeServerSettings(settings);
+      expect(encoded.mcpServers).toEqual(mcpServers);
+      expect(encoded.projectSettingsOverrides?.["synthetic-project"]?.mcpServers).toEqual(mcpServers);
+    }
+    const distinct = { Synthetic_HQ: config, synthetic_hq: config };
+    expect(decodeServerSettingsPatch({ mcpServers: distinct }).mcpServers).toEqual(distinct);
+  });
+
+  it("keeps the name grammar and rejects reserved names in every casing", () => {
+    const decode = Schema.decodeUnknownSync(McpServerName);
+    for (const name of [
+      "",
+      "1synthetic",
+      "synthetic.name",
+      "synthetic name",
+      "synthetic/child",
+      "éxample",
+      `A${"b".repeat(48)}`,
+      "t3-code",
+      "T3-CODE",
+      "T3-Code",
+      "t3-code-direct",
+      "T3-CODE-DIRECT",
+      "T3-Code-Direct",
+    ]) {
+      expect(() => decode(name)).toThrow();
+    }
+    expect(decode("synthetic-1_hq")).toBe("synthetic-1_hq");
+  });
+});
 
 it("drops theme defaults from a client's settings patch", () => {
   expect(
