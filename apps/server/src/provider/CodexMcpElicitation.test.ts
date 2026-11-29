@@ -114,6 +114,53 @@ describe("MCP semantic forms", () => {
       );
   });
 
+  it.each(["frequency", "approval", "permission", "scope"])(
+    "requires explicit %s string choices even with access-like values",
+    (key) => {
+      const form = describeMcpElicitationForm({
+        mode: "form",
+        message: "Synthetic explicit selection.",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            [key]: { type: "string", enum: ["once", "session", "always"], default: "once" },
+          },
+          required: [key],
+        },
+      });
+      NodeAssert.equal(form.kind, "form");
+      if (form.kind !== "form") return;
+      NodeAssert.equal(form.questions[0]?.initialAnswer, undefined);
+      NodeAssert.deepStrictEqual(
+        form.questions[0]?.options.map((option) => option.value),
+        ["once", "session", "always"],
+      );
+      NodeAssert.equal(mcpElicitationFormResponse(form, {}), undefined);
+      NodeAssert.deepStrictEqual(mcpElicitationFormResponse(form, { [key]: "always" }), {
+        action: "accept",
+        content: { [key]: "always" },
+      });
+    },
+  );
+
+  it("retains boolean-only persistence prompts without treating a boolean choice schema as consent", () => {
+    const payload = {
+      mode: "form",
+      requestedSchema: { type: "object", properties: { persist: { type: "boolean" } } },
+    };
+    NodeAssert.equal(describeMcpElicitationForm(payload).kind, "permission");
+    NodeAssert.equal(
+      describeMcpElicitationForm({
+        ...payload,
+        requestedSchema: {
+          type: "object",
+          properties: { persist: { type: "boolean", enum: ["once", "always"] } },
+        },
+      }).kind,
+      "unsupported",
+    );
+  });
+
   it("keeps deletion choices distinct from cancellation and permission grants", () => {
     const form = describeMcpElicitationForm({
       ...approval,
@@ -138,11 +185,12 @@ describe("MCP semantic forms", () => {
       describeMcpElicitationForm({
         mode: "form",
         requestedSchema: {
+          type: "object",
           properties: { approval: { type: "string", enum: ["once", "always"] } },
           required: ["approval"],
         },
       }).kind,
-      "permission",
+      "form",
     );
     for (const requestedSchema of [
       { type: "object", properties: { decision: { type: "string", pattern: "^approve$" } } },

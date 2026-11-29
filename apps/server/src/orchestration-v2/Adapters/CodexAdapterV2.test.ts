@@ -2147,15 +2147,28 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   );
 
   it.effect.each([
-    { runtimeMode: "full-access", turnIdKind: "present" },
-    { runtimeMode: "auto-accept-edits", turnIdKind: "null" },
+    { runtimeMode: "full-access", turnIdKind: "present", field: "approval", choice: "once" },
+    { runtimeMode: "full-access", turnIdKind: "null", field: "approval", choice: "always" },
+    {
+      runtimeMode: "auto-accept-edits",
+      turnIdKind: "present",
+      field: "approval",
+      choice: "always",
+    },
+    { runtimeMode: "auto-accept-edits", turnIdKind: "null", field: "approval", choice: "once" },
+    { runtimeMode: "full-access", turnIdKind: "present", field: "frequency", choice: "once" },
+    { runtimeMode: "auto-accept-edits", turnIdKind: "null", field: "frequency", choice: "always" },
   ] as const)(
-    "handles MCP access approvals in $runtimeMode with a $turnIdKind turn id",
-    ({ runtimeMode, turnIdKind }) =>
+    "MCP string choices: $field=$choice in $runtimeMode with a $turnIdKind turn id",
+    ({ runtimeMode, turnIdKind, field, choice }) =>
       Effect.gen(function* () {
         const nativeThreadId = "mcp-approval-thread";
         const nativeTurnId = "mcp-approval-turn";
         const prompt = "Read the dashboard in Chrome.";
+        const message =
+          field === "frequency"
+            ? "Synthetic schedule: once or always?"
+            : "Allow ChatGPT to use Google Chrome?";
         const pending = yield* Queue.unbounded<OrchestrationV2RuntimeRequest>();
         const harness = yield* makeCodexReplayHarness(
           makeCodexReplayTranscript({
@@ -2184,18 +2197,20 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                     turnId: turnIdKind === "null" ? null : nativeTurnId,
                     serverName: "browser",
                     mode: "form",
-                    message: "Allow ChatGPT to use Google Chrome?",
+                    message,
                     requestedSchema: {
                       type: "object",
-                      properties: { approval: { type: "string", enum: ["once", "always"] } },
-                      required: ["approval"],
+                      properties: {
+                        [field]: { type: "string", enum: ["once", "always"], default: "once" },
+                      },
+                      required: [field],
                     },
                   },
                 },
               },
               {
                 type: "expect_outbound",
-                frame: { id: 0, result: { action: "accept", content: { approval: "once" } } },
+                frame: { id: 0, result: { action: "accept", content: { [field]: choice } } },
               },
               {
                 type: "emit_inbound",
@@ -2225,37 +2240,28 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ...turnInput,
           runtimePolicy: { ...turnInput.runtimePolicy, runtimeMode },
         });
-        if (runtimeMode === "full-access") {
-          const request = yield* Effect.raceFirst(
-            harness.firstTerminal.pipe(Effect.as(undefined)),
-            Queue.take(pending),
-          );
-          assert.isUndefined(request, "Full access must not wait for an MCP approval");
-          assert.deepEqual(
-            harness.terminalEvents().map((event) => event.status),
-            ["completed"],
-          );
-          return;
-        }
         const request = yield* Effect.raceFirst(
           Queue.take(pending),
           harness.firstTerminal.pipe(Effect.andThen(Effect.die("MCP approval was not presented"))),
         );
-        assert.equal(request.kind, "mcp-elicitation");
-        const approvals = harness.events.flatMap((event) =>
+        assert.equal(request.kind, "user_input");
+        const questions = harness.events.flatMap((event) =>
           event.type === "turn_item.updated" &&
-          event.turnItem.type === "approval_request" &&
+          event.turnItem.type === "user_input_request" &&
           event.turnItem.requestId === request.id
-            ? [event.turnItem]
+            ? event.turnItem.questions
             : [],
         );
+        assert.equal(questions[0]?.id, field);
+        assert.include(questions[0]?.question, message);
         assert.deepEqual(
-          approvals.map((approval) => [approval.threadId, approval.appName, approval.prompt]),
-          [[harness.threadId, "Google Chrome", "Allow ChatGPT to use Google Chrome?"]],
+          questions[0]?.options.map((option) => option.value),
+          ["once", "always"],
         );
+        assert.isUndefined(questions[0]?.initialAnswer);
         yield* harness.runtime.respondToRuntimeRequest({
           requestId: request.id,
-          decision: "accept",
+          answers: { [field]: choice },
         });
         yield* harness.firstTerminal;
         assert.deepEqual(

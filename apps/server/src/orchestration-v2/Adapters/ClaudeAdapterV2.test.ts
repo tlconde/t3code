@@ -8695,6 +8695,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       "keep",
       "cancel",
       "abort",
+      "once",
+      "always",
     ] as const)("MCP semantic form returns exact %s", (choice) =>
       Effect.gen(function* () {
         const { harness, elicit, awaitCard } = yield* startElicitationTurn();
@@ -8707,7 +8709,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         });
         yield* Fiber.join(permission);
         const deletion = choice === "delete" || choice === "keep";
-        const values = deletion ? ["delete", "keep"] : ["approve", "reject", "request_changes"];
+        const frequency = choice === "once" || choice === "always";
+        const field = frequency ? "frequency" : "decision";
+        const values = deletion
+          ? ["delete", "keep"]
+          : frequency
+            ? ["once", "always"]
+            : ["approve", "reject", "request_changes"];
         const controller = yield* Effect.sync(() => new AbortController());
         const answer = yield* elicit(
           {
@@ -8715,14 +8723,14 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             requestedSchema: {
               type: "object",
               properties: {
-                decision: {
+                [field]: {
                   type: "string",
                   oneOf: values.map((value) => ({ const: value, title: `Choose ${value}` })),
                   default: values[0],
                 },
-                feedback: { type: "string", maxLength: 2000 },
+                ...(frequency ? {} : { feedback: { type: "string", maxLength: 2000 } }),
               },
-              required: ["decision"],
+              required: [field],
             },
           },
           controller.signal,
@@ -8767,7 +8775,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         );
         assert.isUndefined(answer.pollUnsafe());
         const answers = {
-          decision: choice,
+          [field]: choice,
           ...(choice === "request_changes" ? { feedback: "Exact synthetic feedback" } : {}),
         };
         if (choice === "abort") yield* Effect.sync(() => controller.abort());

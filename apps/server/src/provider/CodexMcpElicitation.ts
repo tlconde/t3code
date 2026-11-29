@@ -128,37 +128,13 @@ const fieldKeys = new Set([
   "minLength",
   "maxLength",
 ]);
-const permissionValues = new Set([
-  "once",
-  "session",
-  "always",
-  "permanent",
-  "forever",
-  "persistent",
-  "allow",
-  "allowonce",
-  "allowonceonly",
-  "allowthistime",
-  "allowforsession",
-  "allowalways",
-  "accept",
-  "acceptonce",
-  "approve",
-  "approveonce",
-  "disallow",
-  "deny",
-  "reject",
-  "decline",
-  "cancel",
-]);
-
 export type McpSemanticForm = {
   readonly kind: "form";
   readonly fields: typeof SemanticFormSchema.Type;
   readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
 };
 
-/** Access grants and business choices share a wire format, but only access grants can be inferred from consent. */
+// String choices have no reliable access-consent marker; their vocabulary never authorizes inference.
 export function describeMcpElicitationForm(
   payload: McpElicitationResponseInput,
 ): { readonly kind: "permission" | "unsupported" } | McpSemanticForm {
@@ -176,28 +152,16 @@ export function describeMcpElicitationForm(
   const required = form.required ?? [];
   if (required.some((key) => !Object.hasOwn(form.properties ?? {}, key)))
     return { kind: "unsupported" };
-  const permission = entries.every(([key, field]) => {
-    if (
-      !Object.keys(field).every(
+  const permission = entries.every(
+    ([key, field]) =>
+      field.type === "boolean" &&
+      isMcpElicitationPersistenceField(key, field) &&
+      field.enum == null &&
+      field.oneOf == null &&
+      Object.keys(field).every(
         (key) => fieldKeys.has(key) && key !== "minLength" && key !== "maxLength",
-      ) ||
-      (field.enum != null && field.oneOf != null) ||
-      field.oneOf?.some((option) =>
-        Object.keys(option).some((key) => key !== "const" && key !== "title"),
-      )
-    )
-      return false;
-    if (field.type === "boolean") return isMcpElicitationPersistenceField(key, field);
-    if (field.type !== undefined && field.type !== null && field.type !== "string") return false;
-    const values = mcpElicitationFieldOptions(field).map((option) =>
-      option.value.toLowerCase().replace(/[\s_-]/g, ""),
-    );
-    return (
-      values.length > 0 &&
-      values.every((value) => permissionValues.has(value)) &&
-      values.some((value) => /once|session|always|permanent|forever|persistent/.test(value))
-    );
-  });
+      ),
+  );
   if (permission) return { kind: "permission" };
   if (!isSemanticFormSchema(payload.requestedSchema)) return { kind: "unsupported" };
   const fields = payload.requestedSchema;
