@@ -770,7 +770,9 @@ it.effect(
           lastError: null,
         },
       });
-      for (const mode of ["live", "message"] as const) {
+      for (const mode of ["live", "message", "live-cancellable", "live-form-answer"] as const) {
+        const answersMode = mode === "live" || mode === "live-form-answer";
+        const supportsCancellation = mode === "live-cancellable" || mode === "live-form-answer";
         const requestId = RuntimeRequestId.make(`request:${mode}`);
         yield* projections.apply({
           id: EventId.make(`request:${mode}`),
@@ -785,8 +787,12 @@ it.effect(
             kind: "user_input",
             status: "pending",
             responseCapability:
-              mode === "live"
-                ? { type: "live", providerSessionId: sessionId }
+              mode !== "message"
+                ? {
+                    type: "live",
+                    providerSessionId: sessionId,
+                    ...(supportsCancellation ? { supportsCancellation: true } : {}),
+                  }
                 : { type: "message" },
             createdAt: now,
             resolvedAt: null,
@@ -838,12 +844,96 @@ it.effect(
             updatedAt: now,
             type: "user_input_request",
             requestId,
-            questions: [],
+            questions: supportsCancellation
+              ? [
+                  {
+                    id: "decision",
+                    header: "Synthetic decision",
+                    question: "Choose a synthetic decision.",
+                    required: true,
+                    allowCustomAnswer: false,
+                    options: [
+                      {
+                        value: "reject",
+                        label: "Reject",
+                        description: "Reject synthetic proposal",
+                      },
+                      {
+                        value: "approve",
+                        label: "Approve",
+                        description: "Approve synthetic proposal",
+                      },
+                    ],
+                  },
+                  {
+                    id: "feedback",
+                    header: "Feedback",
+                    question: "Optional synthetic feedback.",
+                    required: false,
+                    allowCustomAnswer: true,
+                    options: [],
+                    maxLength: 20,
+                  },
+                ]
+              : [],
           },
         });
-        const answers = { text: "Blue", list: ["Red"], codex: { answers: ["Green"] } };
-        const normalizedAnswers = { ...answers, codex: ["Green"] };
+        const answers =
+          mode === "live-form-answer"
+            ? { decision: "reject", feedback: "Exact feedback" }
+            : { text: "Blue", list: ["Red"], codex: { answers: ["Green"] } };
+        const normalizedAnswers =
+          mode === "live-form-answer" ? answers : { ...answers, codex: ["Green"] };
+        if (mode === "live-form-answer") {
+          const before = yield* projections.getRuntimeResponseContext(threadId, requestId);
+          const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+          for (const [index, invalid] of [
+            {},
+            { decision: "unknown" },
+            { decision: ["reject"] },
+            { decision: 42 },
+            { decision: "reject", extra: "unseen" },
+            { decision: "reject", feedback: "x".repeat(21) },
+          ].entries()) {
+            const commandId = CommandId.make(`invalid-form:${index}`);
+            assert.isTrue(
+              Result.isFailure(
+                yield* orchestrator
+                  .dispatch({
+                    type: "runtime-request.respond",
+                    commandId,
+                    threadId,
+                    requestId,
+                    answers: invalid,
+                  })
+                  .pipe(Effect.result),
+              ),
+            );
+            assert.deepEqual(
+              yield* projections.getRuntimeResponseContext(threadId, requestId),
+              before,
+            );
+            assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
+            assert.deepEqual(yield* outbox.listByCommandId(commandId), []);
+          }
+        }
         if (mode === "live") {
+          for (const type of ["thread.user-input.dismiss", "runtime-request.respond"] as const) {
+            const refused = yield* orchestrator
+              .dispatch({
+                type,
+                commandId: CommandId.make(`unsupported-cancel:${type}`),
+                threadId,
+                requestId,
+                ...(type === "runtime-request.respond" ? { decision: "cancel" as const } : {}),
+              })
+              .pipe(Effect.result);
+            assert.isTrue(Result.isFailure(refused));
+            assert.equal(
+              (yield* projections.getRuntimeRequest(threadId, requestId))?.status,
+              "pending",
+            );
+          }
           const pending = yield* projections.getRuntimeResponseContext(threadId, requestId);
           const sequence = yield* orchestrator.getThreadEventSequence(threadId);
           for (const [index, value] of [
@@ -881,7 +971,7 @@ it.effect(
           });
         }
         yield* orchestrator.dispatch(
-          mode === "live"
+          answersMode
             ? {
                 type: "runtime-request.respond",
                 commandId: CommandId.make(`respond:${mode}`),
@@ -901,9 +991,9 @@ it.effect(
           "resolved",
         );
         const response = yield* projections.getRuntimeResponseContext(threadId, requestId);
-        assert.equal(response.node?.status, mode === "live" ? "completed" : "cancelled");
-        assert.equal(response.item?.status, mode === "live" ? "completed" : "cancelled");
-        if (mode === "live") {
+        assert.equal(response.node?.status, answersMode ? "completed" : "cancelled");
+        assert.equal(response.item?.status, answersMode ? "completed" : "cancelled");
+        if (answersMode) {
           assert.isNull((yield* projections.getThread(threadId)).snoozedUntil);
           assert.isNull((yield* projections.getThread(threadId)).snoozedAt);
           assert.deepEqual(response.request?.answers, normalizedAnswers);
@@ -923,6 +1013,35 @@ it.effect(
               },
             ],
           );
+        }
+        if (mode === "live-cancellable") {
+          const effects = yield* outbox.listByCommandId(CommandId.make(`respond:${mode}`));
+          assert.deepEqual(
+            effects.map((effect) => effect.request),
+            [
+              {
+                type: "runtime-request.respond",
+                providerSessionId: sessionId,
+                requestId,
+                decision: "cancel",
+              },
+            ],
+          );
+          for (const type of ["thread.user-input.dismiss", "runtime-request.respond"] as const) {
+            assert.isTrue(
+              Result.isFailure(
+                yield* orchestrator
+                  .dispatch({
+                    type,
+                    commandId: CommandId.make(`late-cancel:${type}`),
+                    threadId,
+                    requestId,
+                    ...(type === "runtime-request.respond" ? { decision: "cancel" as const } : {}),
+                  })
+                  .pipe(Effect.result),
+              ),
+            );
+          }
         }
       }
       yield* orchestrator.dispatch({
@@ -2733,7 +2852,11 @@ it.effect("keeps a snooze when a live question is cancelled or an approval is an
           nativeRequestRef: null,
           kind,
           status: "pending",
-          responseCapability: { type: "live", providerSessionId: sessionId },
+          responseCapability: {
+            type: "live",
+            providerSessionId: sessionId,
+            ...(kind === "user_input" ? { supportsCancellation: true } : {}),
+          },
           createdAt: now,
           resolvedAt: null,
         },

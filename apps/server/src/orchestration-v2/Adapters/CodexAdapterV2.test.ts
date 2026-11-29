@@ -29,6 +29,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
+  RuntimeRequestId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -53,6 +54,7 @@ import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -2255,6 +2257,194 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           requestId: request.id,
           decision: "accept",
         });
+        yield* harness.firstTerminal;
+        assert.deepEqual(
+          harness.terminalEvents().map((event) => event.status),
+          ["completed"],
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect.each([
+    { choice: "approve", runtimeMode: "full-access", cancel: false },
+    { choice: "reject", runtimeMode: "full-access", cancel: false },
+    { choice: "request_changes", runtimeMode: "approval-required", cancel: false },
+    { choice: "delete", runtimeMode: "full-access", cancel: false },
+    { choice: "keep", runtimeMode: "approval-required", cancel: false },
+    { choice: "delete", runtimeMode: "full-access", cancel: true },
+  ] as const)(
+    "MCP semantic form submits $choice in $runtimeMode (cancel=$cancel)",
+    ({ choice, runtimeMode, cancel }) =>
+      Effect.gen(function* () {
+        const nativeThreadId = "synthetic-form-thread";
+        const nativeTurnId = "synthetic-form-turn";
+        const prompt = "Exercise a labelled synthetic form.";
+        const deletion = choice === "delete" || choice === "keep";
+        const values = deletion ? ["delete", "keep"] : ["approve", "reject", "request_changes"];
+        const answers = {
+          decision: choice,
+          ...(choice === "request_changes" ? { feedback: "Synthetic requested change" } : {}),
+        };
+        const pending = yield* Queue.unbounded<OrchestrationV2RuntimeRequest>();
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "synthetic-semantic-form",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId,
+                prompt,
+                ...(runtimeMode === "full-access"
+                  ? {}
+                  : {
+                      turnPolicy: {
+                        approvalPolicy: "untrusted",
+                        sandboxPolicy: { type: "readOnly" },
+                      },
+                    }),
+              }),
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 0,
+                  method: "mcpServer/elicitation/request",
+                  params: {
+                    threadId: nativeThreadId,
+                    turnId: nativeTurnId,
+                    serverName: "synthetic",
+                    mode: "form",
+                    message: "Synthetic decision — choose explicitly.",
+                    requestedSchema: {
+                      type: "object",
+                      properties: {
+                        decision: {
+                          type: "string",
+                          oneOf: values.map((value) => ({
+                            const: value,
+                            title: `Choose ${value}`,
+                          })),
+                          default: values[0],
+                        },
+                        feedback: { type: "string", maxLength: 2000 },
+                      },
+                      required: ["decision"],
+                    },
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: {
+                  id: 0,
+                  result: cancel ? { action: "cancel" } : { action: "accept", content: answers },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                  },
+                },
+              },
+            ],
+          }),
+          (event) =>
+            event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"
+              ? Queue.offer(pending, event.runtimeRequest)
+              : Effect.void,
+        );
+        const turnInput = makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("synthetic-form-attempt"),
+          text: prompt,
+        });
+        yield* harness.runtime.startTurn({
+          ...turnInput,
+          runtimePolicy: { ...turnInput.runtimePolicy, runtimeMode },
+        });
+        const request = yield* Effect.raceFirst(
+          Queue.take(pending),
+          harness.firstTerminal.pipe(
+            Effect.andThen(Effect.die("MCP semantic form was not presented")),
+          ),
+        );
+        assert.equal(request.kind, "user_input");
+        assert.equal(request.responseCapability.type, "live");
+        assert.isTrue(
+          request.responseCapability.type === "live" &&
+            request.responseCapability.supportsCancellation,
+        );
+        const item = harness.events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "user_input_request" &&
+          event.turnItem.requestId === request.id
+            ? [event.turnItem]
+            : [],
+        )[0];
+        assert.exists(item);
+        assert.deepEqual(
+          item?.questions[0]?.options.map((option) => [option.value, option.label]),
+          values.map((value) => [value, `Choose ${value}`]),
+        );
+        assert.isUndefined(item?.questions[0]?.initialAnswer);
+        assert.isFalse(item?.questions[1]?.required);
+        for (const invalid of [
+          {},
+          { decision: "unseen" },
+          { decision: [choice] },
+          { decision: choice, unexpected: "value" },
+        ]) {
+          assert.isTrue(
+            Result.isFailure(
+              yield* harness.runtime
+                .respondToRuntimeRequest({ requestId: request.id, answers: invalid })
+                .pipe(Effect.result),
+            ),
+          );
+        }
+        assert.isTrue(
+          Result.isFailure(
+            yield* harness.runtime
+              .respondToRuntimeRequest({ requestId: request.id, decision: "decline" })
+              .pipe(Effect.result),
+          ),
+        );
+        assert.isTrue(
+          Result.isFailure(
+            yield* harness.runtime
+              .respondToRuntimeRequest({
+                requestId: RuntimeRequestId.make("wrong-synthetic-request"),
+                answers,
+              })
+              .pipe(Effect.result),
+          ),
+        );
+        yield* harness.runtime.respondToRuntimeRequest({
+          requestId: request.id,
+          ...(cancel ? { decision: "cancel" as const } : { answers }),
+        });
+        assert.isTrue(
+          Result.isFailure(
+            yield* harness.runtime
+              .respondToRuntimeRequest({ requestId: request.id, answers })
+              .pipe(Effect.result),
+          ),
+        );
         yield* harness.firstTerminal;
         assert.deepEqual(
           harness.terminalEvents().map((event) => event.status),

@@ -74,6 +74,7 @@ import type {
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
   OrchestrationV2ExecutionNode,
+  OrchestrationV2UserInputQuestion,
   ModelSelection,
   OrchestrationV2PlanArtifact,
   OrchestrationV2ProviderCapabilities,
@@ -130,6 +131,9 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
 import {
   describeMcpElicitation,
+  describeMcpElicitationForm,
+  mcpElicitationFormResponse,
+  type McpSemanticForm,
   toMcpElicitationResponse,
 } from "../../provider/CodexMcpElicitation.ts";
 import {
@@ -1626,6 +1630,11 @@ interface PendingCodexSubagentTurnStarted {
 }
 
 type PendingCodexRuntimeRequest =
+  | {
+      readonly type: "mcp_form";
+      readonly form: McpSemanticForm;
+      readonly response: Deferred.Deferred<CodexSchema.McpServerElicitationRequestResponse, never>;
+    }
   | {
       readonly type: "approval";
       readonly requestKind: ProviderRequestKind;
@@ -5257,6 +5266,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           readonly nativeRequestId: string;
           readonly questions: ReadonlyArray<CodexSchema.ToolRequestUserInputParams__ToolRequestUserInputQuestion>;
           readonly responseMode?: "message";
+          readonly normalizedQuestions?: ReadonlyArray<OrchestrationV2UserInputQuestion>;
+          readonly supportsCancellation?: true;
         }) {
           const createdAt = yield* DateTime.now;
           const requestId = yield* idAllocator.allocate.runtimeRequest({
@@ -5276,16 +5287,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               question.id,
             ]),
           );
-          const questions = input.questions.map((question, index) => ({
-            id: nonEmptyText(question.id, `question-${index + 1}`),
-            header: nonEmptyText(question.header, "Question"),
-            question: nonEmptyText(question.question, "Choose an answer."),
-            options:
-              question.options?.map((option, optionIndex) => ({
-                label: nonEmptyText(option.label, `Option ${optionIndex + 1}`),
-                description: nonEmptyText(option.description, option.label),
-              })) ?? [],
-          }));
+          const questions =
+            input.normalizedQuestions ??
+            input.questions.map((question, index) => ({
+              id: nonEmptyText(question.id, `question-${index + 1}`),
+              header: nonEmptyText(question.header, "Question"),
+              question: nonEmptyText(question.question, "Choose an answer."),
+              options:
+                question.options?.map((option, optionIndex) => ({
+                  label: nonEmptyText(option.label, `Option ${optionIndex + 1}`),
+                  description: nonEmptyText(option.description, option.label),
+                })) ?? [],
+            }));
           const nodeId = idAllocator.derive.nodeFromProviderItem({
             driver: CODEX_PROVIDER,
             nativeItemId: input.nativeItemId,
@@ -5326,7 +5339,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             responseCapability:
               input.responseMode === "message"
                 ? { type: "message" }
-                : { type: "live", providerSessionId },
+                : {
+                    type: "live",
+                    providerSessionId,
+                    ...(input.supportsCancellation ? { supportsCancellation: true } : {}),
+                  },
             createdAt,
             resolvedAt: null,
           };
@@ -6658,17 +6675,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }).pipe(Effect.orDie),
         );
 
+        let mcpSemanticRequestSequence = 0;
         yield* client.handleServerRequest("mcpServer/elicitation/request", (payload) =>
           Effect.gen(function* () {
-            const acceptance = toMcpElicitationResponse(payload, "accept");
-            if (acceptance.action !== "accept") {
-              yield* Effect.logWarning("Cancelled an unsupported MCP elicitation.", {
-                serverName: payload.serverName,
-                mode: payload.mode,
-              });
-              return {
-                action: "cancel",
-              } satisfies CodexSchema.McpServerElicitationRequestResponse;
+            const describedForm = describeMcpElicitationForm(payload);
+            if (describedForm.kind === "unsupported") {
+              yield* Effect.logWarning("Cancelled an unsupported MCP elicitation.");
+              return { action: "cancel" } satisfies CodexSchema.McpServerElicitationRequestResponse;
             }
             const context =
               payload.turnId === undefined || payload.turnId === null
@@ -6683,6 +6696,55 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 action: "cancel",
               } satisfies CodexSchema.McpServerElicitationRequestResponse;
             }
+
+            if (describedForm.kind === "form") {
+              const nativeRequestId = `mcp-form:${context.providerTurnId}:${++mcpSemanticRequestSequence}`;
+              const artifacts = yield* buildUserInputRequestArtifacts({
+                context,
+                nativeItemId: nativeRequestId,
+                nativeRequestId,
+                questions: [],
+                normalizedQuestions: describedForm.questions,
+                supportsCancellation: true,
+              });
+              const response =
+                yield* Deferred.make<CodexSchema.McpServerElicitationRequestResponse>();
+              yield* Ref.update(pendingRuntimeRequests, (current) =>
+                new Map(current).set(String(artifacts.request.id), {
+                  type: "mcp_form",
+                  form: describedForm,
+                  response,
+                }),
+              );
+              yield* emitProviderEvent({
+                type: "node.updated",
+                driver: CODEX_PROVIDER,
+                node: artifacts.node,
+              });
+              yield* emitProviderEvent({
+                type: "turn_item.updated",
+                driver: CODEX_PROVIDER,
+                turnItem: artifacts.turnItem,
+              });
+              yield* emitProviderEvent({
+                type: "runtime_request.updated",
+                driver: CODEX_PROVIDER,
+                threadId: artifacts.node.threadId,
+                runtimeRequest: artifacts.request,
+              });
+              return yield* Deferred.await(response).pipe(
+                Effect.ensuring(
+                  Ref.update(pendingRuntimeRequests, (current) => {
+                    const updated = new Map(current);
+                    updated.delete(String(artifacts.request.id));
+                    return updated;
+                  }),
+                ),
+              );
+            }
+            const acceptance = toMcpElicitationResponse(payload, "accept");
+            if (acceptance.action !== "accept")
+              return { action: "cancel" } satisfies CodexSchema.McpServerElicitationRequestResponse;
 
             // T3's own tools leave what they ask with the thread's MCP session while they wait.
             // A request is T3's when it is one of those, whatever a server calls itself.
@@ -9488,6 +9550,27 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     `No pending Codex runtime request ${requestInput.requestId}.`,
                   ),
                 });
+              }
+              if (pending.type === "mcp_form") {
+                const response =
+                  requestInput.decision === "cancel" && requestInput.answers === undefined
+                    ? { action: "cancel" as const }
+                    : requestInput.decision === undefined && requestInput.answers !== undefined
+                      ? mcpElicitationFormResponse(pending.form, requestInput.answers)
+                      : undefined;
+                if (
+                  response === undefined ||
+                  !(yield* Deferred.succeed(pending.response, response))
+                ) {
+                  return yield* new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
+                    driver: CODEX_PROVIDER,
+                    requestId: requestInput.requestId,
+                    cause: toProtocolError(
+                      "The MCP form requires valid answers or explicit cancellation and must still be pending.",
+                    ),
+                  });
+                }
+                return;
               }
               if (pending.type === "user_input") {
                 if (requestInput.answers === undefined) {

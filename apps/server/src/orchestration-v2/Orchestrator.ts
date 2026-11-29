@@ -11802,6 +11802,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       if (
+        runtimeRequest.kind === "user_input" &&
+        runtimeRequest.responseCapability.type === "live" &&
+        command.decision !== undefined &&
+        (command.decision !== "cancel" ||
+          runtimeRequest.responseCapability.supportsCancellation !== true ||
+          command.answers !== undefined)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "This question does not support that decision. Answer it or stop the turn.",
+        });
+      }
+      if (
         command.feedback !== undefined &&
         (runtimeRequest.responseCapability.type !== "live" ||
           !runtimeRequest.responseCapability.supportsFeedback ||
@@ -11856,6 +11870,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
       }
 
+      // Cancellable native forms advertise their complete scalar questions. Refuse bad
+      // submissions before the outbox can resolve the visible request ahead of the provider.
+      if (
+        runtimeRequest.kind === "user_input" &&
+        runtimeRequest.responseCapability.type === "live" &&
+        runtimeRequest.responseCapability.supportsCancellation === true &&
+        command.decision === undefined
+      ) {
+        const questions =
+          context.item?.type === "user_input_request" ? context.item.questions : undefined;
+        if (
+          answers === undefined ||
+          questions === undefined ||
+          Object.keys(answers).some((key) => !questions.some((question) => question.id === key)) ||
+          questions.some((question) => {
+            const answer = Object.hasOwn(answers, question.id) ? answers[question.id] : undefined;
+            if (answer === undefined || (answer === "" && question.required === false))
+              return question.required === true;
+            if (typeof answer !== "string") return true;
+            const length = Array.from(answer).length;
+            return (
+              (question.minLength !== undefined && length < question.minLength) ||
+              (question.maxLength !== undefined && length > question.maxLength) ||
+              (question.options.length > 0 &&
+                question.allowCustomAnswer !== true &&
+                !question.options.some((option) => (option.value ?? option.label) === answer))
+            );
+          })
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "The form requires valid answers to its current questions.",
+          });
+        }
+      }
       const approvalTurnItem = context.item;
       const resolvedNodeStatus =
         command.decision === "decline" || command.decision === "cancel"
@@ -12246,7 +12296,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "This question has already been answered.",
         });
       }
-      if (request.kind !== "user_input" || request.responseCapability.type !== "message") {
+      if (
+        request.kind !== "user_input" ||
+        (request.responseCapability.type !== "message" &&
+          !(
+            request.responseCapability.type === "live" &&
+            request.responseCapability.supportsCancellation === true
+          ))
+      ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
