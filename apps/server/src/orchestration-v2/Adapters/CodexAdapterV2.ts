@@ -1077,10 +1077,19 @@ const codexMcpStartupNeedsSignIn = (payload: {
 
 /** A sign-in Codex started, waiting for its callback page on this machine to be opened. */
 interface CodexMcpSignIn {
-  readonly redirectUri: string;
-  readonly state: string;
+  readonly threadId: string;
+  readonly server: string;
   readonly succeeded: Deferred.Deferred<boolean>;
+  phase:
+    | { readonly type: "starting" }
+    | {
+        readonly type: "ready" | "completing";
+        readonly redirectUri: string;
+        readonly state: string;
+      };
 }
+
+const codexMcpSignInKey = (threadId: string, server: string) => JSON.stringify([threadId, server]);
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
@@ -2428,7 +2437,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const activeTurns = yield* Ref.make(new Map<string, ActiveCodexTurnContext>());
         // Codex reports MCP startup on thread start, usually before the turn context exists.
         const mcpStartupFailures = new Map<string, Map<string, CodexMcpStartupFailure>>();
-        // By server name: the shared app-server signs a server in for every thread at once.
+        // Project overrides can give the same exact server name different endpoints per thread.
         const mcpSignIns = new Map<string, CodexMcpSignIn>();
         const turnTokenUsageByThread = new Map<string, CodexTurnTokenUsageState>();
         const usageStateForThread = (nativeThreadId: string) => {
@@ -5609,7 +5618,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         yield* client.handleServerNotification("mcpServer/oauthLogin/completed", (payload) =>
           Effect.suspend(() => {
-            const signIn = mcpSignIns.get(payload.name);
+            const matching =
+              payload.threadId == null
+                ? [...mcpSignIns.values()].filter((pending) => pending.server === payload.name)
+                : [mcpSignIns.get(codexMcpSignInKey(payload.threadId, payload.name))];
+            // Older Codex omits the thread: never choose between retained attempts for an alias.
+            const signIn = matching.length === 1 ? matching[0] : undefined;
             return signIn === undefined
               ? Effect.void
               : Deferred.succeed(signIn.succeeded, payload.success).pipe(Effect.asVoid);
@@ -9638,52 +9652,72 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             start: Effect.fn("CodexAdapterV2.mcpSignIn.start")(
               function* ({ providerThread, server }) {
                 const threadId = yield* getNativeThreadId(providerThread);
-                // A notice can outlive its problem, as when another client signed the server in.
-                const status = yield* ensureInitialized.pipe(
-                  Effect.andThen(
-                    withLoadedThread(
-                      providerThread,
-                      threadId,
-                      client.request("mcpServerStatus/list", {
-                        serverName: server,
-                        threadId,
-                        detail: "toolsAndAuthOnly",
-                      }),
-                    ),
-                  ),
-                  Effect.orElseSucceed(() => ({ data: [] })),
-                );
-                if (status.data.some((entry) => entry.runtimeStatus === "connected")) {
-                  return { authorizationUrl: null };
-                }
-                // With the thread, Codex reconnects the server there once the sign-in succeeds.
-                const { authorizationUrl } = yield* ensureInitialized.pipe(
-                  Effect.andThen(
-                    withLoadedThread(
-                      providerThread,
-                      threadId,
-                      client.request("mcpServer/oauth/login", { name: server, threadId }),
-                    ),
-                  ),
-                );
-                const params = yield* Effect.try({
-                  try: () => new URL(authorizationUrl).searchParams,
-                  catch: () =>
-                    new ProviderMcpSignInError({
-                      server,
-                      detail: `Codex returned a sign-in page for ${server} that T3 Code can't open.`,
-                    }),
+                const key = codexMcpSignInKey(threadId, server);
+                const succeeded = yield* Deferred.make<boolean>();
+                // Reserve before any native request: another start or an early notification may arrive.
+                const signIn: CodexMcpSignIn = {
+                  threadId,
+                  server,
+                  succeeded,
+                  phase: { type: "starting" },
+                };
+                const forget = Effect.sync(() => {
+                  if (mcpSignIns.get(key) === signIn) mcpSignIns.delete(key);
                 });
-                const redirectUri = params.get("redirect_uri");
-                const state = params.get("state");
-                if (redirectUri !== null && state !== null) {
-                  mcpSignIns.set(server, {
-                    redirectUri,
-                    state,
-                    succeeded: yield* Deferred.make<boolean>(),
+                return yield* Effect.gen(function* () {
+                  if (mcpSignIns.has(key)) {
+                    return yield* new ProviderMcpSignInError({
+                      server,
+                      detail: `Finish the existing sign-in to ${server} before starting another.`,
+                    });
+                  }
+                  mcpSignIns.set(key, signIn);
+                  // A notice can outlive its problem, as when another client signed the server in.
+                  const status = yield* ensureInitialized.pipe(
+                    Effect.andThen(
+                      withLoadedThread(
+                        providerThread,
+                        threadId,
+                        client.request("mcpServerStatus/list", {
+                          serverName: server,
+                          threadId,
+                          detail: "toolsAndAuthOnly",
+                        }),
+                      ),
+                    ),
+                    Effect.orElseSucceed(() => ({ data: [] })),
+                  );
+                  if (status.data.some((entry) => entry.runtimeStatus === "connected")) {
+                    yield* forget;
+                    return { authorizationUrl: null };
+                  }
+                  const { authorizationUrl } = yield* ensureInitialized.pipe(
+                    Effect.andThen(
+                      withLoadedThread(
+                        providerThread,
+                        threadId,
+                        client.request("mcpServer/oauth/login", { name: server, threadId }),
+                      ),
+                    ),
+                  );
+                  const params = yield* Effect.try({
+                    try: () => new URL(authorizationUrl).searchParams,
+                    catch: () =>
+                      new ProviderMcpSignInError({
+                        server,
+                        detail: `Codex returned a sign-in page for ${server} that T3 Code can't open.`,
+                      }),
                   });
-                }
-                return { authorizationUrl };
+                  const redirectUri = params.get("redirect_uri");
+                  const state = params.get("state");
+                  if (!redirectUri || !state)
+                    return yield* new ProviderMcpSignInError({
+                      server,
+                      detail: `Codex returned an incomplete sign-in page for ${server}. Start again.`,
+                    });
+                  signIn.phase = { type: "ready", redirectUri, state };
+                  return { authorizationUrl };
+                }).pipe(Effect.onExit((exit) => (Exit.isFailure(exit) ? forget : Effect.void)));
               },
               Effect.mapError((cause) =>
                 isProviderMcpSignInError(cause)
@@ -9696,56 +9730,81 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ),
             ),
             complete: Effect.fn("CodexAdapterV2.mcpSignIn.complete")(function* ({
+              providerThread,
               server,
               callbackUrl,
             }) {
               const fail = (detail: string) => new ProviderMcpSignInError({ server, detail });
-              const signIn = mcpSignIns.get(server);
+              const threadId = yield* getNativeThreadId(providerThread);
+              const key = codexMcpSignInKey(threadId, server);
+              const signIn = mcpSignIns.get(key);
               if (signIn === undefined) return yield* fail(`Start the sign-in to ${server} again.`);
-              // A browser on this machine may already have opened Codex's callback page.
-              let delivered = true;
-              if (!(yield* Deferred.isDone(signIn.succeeded))) {
+              let claimed = false;
+              return yield* Effect.gen(function* () {
+                // Validate even if Codex's browser has already reached its listener and settled the result.
                 const callback = yield* Effect.try({
-                  try: () => oauthCallbackUrl(callbackUrl, signIn.redirectUri, signIn.state),
-                  catch: () =>
-                    fail(
-                      "That address isn't from this sign-in. Paste the address your browser went to after you approved.",
-                    ),
+                  try: () => {
+                    if (mcpSignIns.get(key) !== signIn)
+                      throw fail(`Start the sign-in to ${server} again.`);
+                    if (signIn.phase.type === "starting")
+                      throw fail(`The sign-in to ${server} is still starting.`);
+                    if (signIn.phase.type === "completing")
+                      throw fail(`The sign-in to ${server} is already completing.`);
+                    const callback = oauthCallbackUrl(
+                      callbackUrl,
+                      signIn.phase.redirectUri,
+                      signIn.phase.state,
+                    );
+                    if (!LOOPBACK_HOSTNAMES.has(callback.hostname))
+                      throw fail(
+                        `Codex takes this sign-in at ${callback.host}. Finish it in a browser that can reach that address.`,
+                      );
+                    // Claim completion in the same synchronous boundary as validation.
+                    signIn.phase = { ...signIn.phase, type: "completing" };
+                    claimed = true;
+                    return callback;
+                  },
+                  catch: (cause) =>
+                    isProviderMcpSignInError(cause)
+                      ? cause
+                      : fail(
+                          "That address isn't from this sign-in. Paste the address your browser went to after you approved.",
+                        ),
                 });
-                if (!LOOPBACK_HOSTNAMES.has(callback.hostname)) {
-                  return yield* fail(
-                    `Codex takes this sign-in at ${callback.host}. Finish it in a browser that can reach that address.`,
+                let delivered = true;
+                if (!(yield* Deferred.isDone(signIn.succeeded))) {
+                  // Codex listens on its own machine. A refused request can still follow a successful local browser callback.
+                  delivered = yield* HttpClient.get(callback).pipe(
+                    Effect.provide(FetchHttpClient.layer),
+                    Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+                    Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+                    Effect.timeout("10 seconds"),
+                    Effect.as(true),
+                    Effect.orElseSucceed(() => false),
                   );
                 }
-                // Codex listens on the machine it runs on, which may not be the browser's. Its
-                // listener closes once a browser reached it, so a refused request can still win.
-                delivered = yield* HttpClient.get(callback).pipe(
-                  Effect.provide(FetchHttpClient.layer),
-                  Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
-                  Effect.provideService(HttpClient.TracerPropagationEnabled, false),
-                  Effect.timeout("10 seconds"),
-                  Effect.as(true),
-                  Effect.orElseSucceed(() => false),
-                );
-              }
-              const succeeded = yield* Deferred.await(signIn.succeeded).pipe(
-                Effect.timeoutOrElse({
-                  duration: delivered ? "30 seconds" : "2 seconds",
-                  orElse: () =>
-                    Effect.fail(
-                      fail(
-                        delivered
-                          ? `Codex didn't finish the sign-in to ${server}. Start again.`
-                          : `Codex didn't take the sign-in to ${server}. Start again.`,
+                const succeeded = yield* Deferred.await(signIn.succeeded).pipe(
+                  Effect.timeoutOrElse({
+                    duration: delivered ? "30 seconds" : "2 seconds",
+                    orElse: () =>
+                      Effect.fail(
+                        fail(
+                          delivered
+                            ? `Codex didn't finish the sign-in to ${server}. Start again.`
+                            : `Codex didn't take the sign-in to ${server}. Start again.`,
+                        ),
                       ),
-                    ),
-                }),
+                  }),
+                );
+                if (!succeeded)
+                  return yield* fail(`${server} didn't accept the sign-in. Start again.`);
+              }).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    if (claimed && mcpSignIns.get(key) === signIn) mcpSignIns.delete(key);
+                  }),
+                ),
               );
-              // A newer start may have replaced this sign-in while it finished.
-              if (mcpSignIns.get(server) === signIn) mcpSignIns.delete(server);
-              if (!succeeded) {
-                return yield* fail(`${server} didn't accept the sign-in. Start again.`);
-              }
             }),
           },
           readThreadSnapshot: Effect.fn("CodexAdapterV2.readThreadSnapshot")(
