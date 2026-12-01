@@ -4886,8 +4886,6 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         const invalid = yield* mcpSignIn.complete({ ...input, callbackUrl }).pipe(Effect.result);
         assert.strictEqual(invalid._tag, "Failure");
       }
-      // Closing the dialog discards only its URL; reopening recovers the same attempt.
-      assert.deepEqual(yield* mcpSignIn.start(input), { authorizationUrl });
       yield* mcpSignIn.complete({
         ...input,
         callbackUrl: "127.0.0.1:50123/callback/abc?code=c1&state=s1",
@@ -4911,14 +4909,19 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
-  it.effect.each([false, true])(
-    "MCP sign-in reopening preserves pending work and recovers native failure: terminal=%s",
-    (terminal) =>
+  it.effect.each(["pending", "failure", "success", "revoked"] as const)(
+    "MCP sign-in reopening recovers pending and terminal native outcomes: outcome=%s",
+    (outcome) =>
       Effect.gen(function* () {
+        const terminal = outcome !== "pending";
         const nativeThreadId = "oauth-reopen-thread";
         const url = (state: string) =>
           `https://mcp.example.test/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A50123%2Fcallback&state=${state}`;
-        const start = (id: number, state: string): Array<CodexReplay.CodexAppServerReplayEntry> => [
+        const start = (
+          id: number,
+          state: string,
+          connected = false,
+        ): Array<CodexReplay.CodexAppServerReplayEntry> => [
           {
             type: "expect_outbound",
             frame: {
@@ -4931,7 +4934,26 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               },
             },
           },
-          { type: "emit_inbound", frame: { id, result: { data: [] } } },
+          {
+            type: "emit_inbound",
+            frame: {
+              id,
+              result: {
+                data: connected
+                  ? [
+                      {
+                        name: "HQ_Test",
+                        runtimeStatus: "connected",
+                        authStatus: "oAuth",
+                        tools: {},
+                        resources: [],
+                        resourceTemplates: [],
+                      },
+                    ]
+                  : [],
+              },
+            },
+          },
           {
             type: "expect_outbound",
             frame: {
@@ -4964,7 +4986,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                       type: "emit_inbound" as const,
                       frame: {
                         method: "mcpServer/oauthLogin/completed",
-                        params: { name: "HQ_Test", threadId: nativeThreadId, success: false },
+                        params: {
+                          name: "HQ_Test",
+                          threadId: nativeThreadId,
+                          success: outcome !== "failure",
+                        },
                       },
                     },
                   ]
@@ -4976,7 +5002,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   params: { name: "synthetic-fence", threadId: nativeThreadId, success: false },
                 },
               },
-              ...(terminal ? start(5, "second") : []),
+              ...(terminal
+                ? outcome === "success"
+                  ? start(5, "unused", true).slice(0, 2)
+                  : start(5, "second")
+                : []),
             ],
           }),
           undefined,
@@ -5002,11 +5032,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.deepEqual(yield* signIn.start(input), { authorizationUrl: url("first") });
         yield* Deferred.await(handled);
         assert.deepEqual(yield* signIn.start(input), {
-          authorizationUrl: url(terminal ? "second" : "first"),
+          authorizationUrl: outcome === "success" ? null : url(terminal ? "second" : "first"),
         });
-        assert.deepEqual(yield* signIn.start(input), {
-          authorizationUrl: url(terminal ? "second" : "first"),
-        });
+        if (outcome !== "success")
+          assert.deepEqual(yield* signIn.start(input), {
+            authorizationUrl: url(terminal ? "second" : "first"),
+          });
         if (terminal) {
           const stale = yield* signIn
             .complete({
@@ -5015,7 +5046,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             })
             .pipe(Effect.result);
           assert.strictEqual(stale._tag, "Failure");
-          assert.deepEqual(yield* signIn.start(input), { authorizationUrl: url("second") });
+          if (outcome !== "success")
+            assert.deepEqual(yield* signIn.start(input), { authorizationUrl: url("second") });
         }
       }).pipe(
         Effect.provide(

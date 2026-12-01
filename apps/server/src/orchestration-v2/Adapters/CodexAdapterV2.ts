@@ -9786,9 +9786,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                         detail: `Finish the existing sign-in to ${server} before starting another.`,
                       });
                     // Closing a dialog loses only its local URL. Do not start a competing login.
-                    // Only a native terminal failure releases a ready attempt; a local timer
+                    // Only a native terminal result releases a ready attempt; a local timer
                     // cannot distinguish a delayed completion from a later attempt.
-                    if (retained.outcome !== false)
+                    if (retained.outcome === undefined)
                       return { authorizationUrl: retained.phase.authorizationUrl };
                   }
                   mcpSignIns.set(key, signIn);
