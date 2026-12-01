@@ -79,8 +79,6 @@ import * as FeedbackHandlers from "./toolkits/feedback/handlers.ts";
 import { FeedbackToolkit } from "./toolkits/feedback/tools.ts";
 import * as Feedback from "../feedback/FeedbackService.ts";
 import { EnvironmentToolkit } from "./toolkits/environment/tools.ts";
-import { SharedMcpOAuthToolkit } from "./toolkits/sharedMcpOAuth/tools.ts";
-import * as SharedMcpOAuthHandlers from "./toolkits/sharedMcpOAuth/handlers.ts";
 import * as EnvironmentHandlers from "./toolkits/environment/handlers.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
 import * as ThemeHandlers from "./toolkits/theme/handlers.ts";
@@ -1545,11 +1543,6 @@ const layerEnvironmentToolkit = toolkitRegistration(
   EnvironmentHandlers.layer,
 ).pipe(Layer.provide(ThreadCommandExecutor.layer));
 
-const layerSharedMcpOAuthToolkit = toolkitRegistration(
-  SharedMcpOAuthToolkit,
-  SharedMcpOAuthHandlers.layer,
-).pipe(Layer.provide(ThreadCommandExecutor.layer));
-
 const layerThemeToolkit = toolkitRegistration(ThemeToolkit, ThemeHandlers.layer).pipe(
   Layer.provide(ThreadCommandExecutor.layer),
 );
@@ -1633,7 +1626,6 @@ export const layerTools = Layer.mergeAll(
   layerProjectRegistration,
   layerFeedbackToolkit,
   layerEnvironmentToolkit,
-  layerSharedMcpOAuthToolkit,
   layerThemeToolkit,
   layerPreviewControlsRegistration,
   layerWorktreeToolkitRegistration,
