@@ -399,6 +399,10 @@
       "types": "./src/state/usageAccess.ts",
       "default": "./src/state/usageAccess.ts"
     },
+    "./state/shared-mcp-oauth": {
+      "types": "./src/state/sharedMcpOAuth.ts",
+      "default": "./src/state/sharedMcpOAuth.ts"
+    },
     "./state/shared-settings": {
       "types": "./src/state/sharedSettings.ts",
       "default": "./src/state/sharedSettings.ts"
