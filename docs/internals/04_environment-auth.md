@@ -59,7 +59,11 @@ model.
   picks its own modes, so only a caller at the broadest mode a thread may run in here (full access,
   or an administrator's ceiling below it) can start or change runs, change what workflows store, or
   read webhook paths. Narrower callers can still read runs.
-- **Shared MCP OAuth stays in the server.** Managed servers reach provider processes through
+- **Shared MCP OAuth stays in the server.** The browser returns to
+  `GET /oauth/shared-mcp/callback` on the server's loopback address. That request is not a
+  session: the pending attempt's `state` is the only binding, and it is completed by the same
+  operation as a pasted callback. The page is fixed text, and the authorization code is omitted
+  from request logs. Managed servers reach provider processes through
   the existing stdio bridge and a thread-credential-only `/mcp/shared/` route. Each request
   rechecks the live thread's owner, project and enabled connection, then resolves the current
   grant. Initialization and idle event streams do not require an active run: the provider

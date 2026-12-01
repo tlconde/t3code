@@ -2,7 +2,7 @@ import type { EnvironmentId, SharedMcpOAuthStatus } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { T, useGT } from "gt-react";
 import { CheckIcon, CopyIcon, ExternalLinkIcon } from "lucide-react";
-import { useEffectEvent, useId, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useLiveRefresh } from "../../hooks/useLiveRefresh";
@@ -167,21 +167,35 @@ export function SharedMcpServerSignIn({
   const [phase, setPhase] = useState<"idle" | "starting" | "finishing">("idle");
   const [failure, setFailure] = useState<string | null>(null);
   const generation = useRef(0);
+  const readId = useRef(0);
   const target = sharedMcpOAuthTarget(entry);
   const blocked = blockLabel(entry, gt);
 
-  const refreshStatus = useEffectEvent(async () => {
+  const refreshStatus = useEffectEvent(async (quiet = false) => {
     if (entry.blocked !== null) return;
-    const current = ++generation.current;
+    if (quiet && phase !== "idle") return;
+    const current = quiet ? generation.current : ++generation.current;
+    const id = ++readId.current;
     const result = await readStatus({ environmentId, input: target });
-    if (current !== generation.current) return;
+    if (current !== generation.current || id !== readId.current) return;
     if (result._tag === "Failure") {
       setStatusError(formatEnvironmentQueryError(result.cause));
       return;
     }
     setStatusError(null);
     setStatus(result.value);
-    if (result.value.state !== "pending") setAttempt(null);
+    if (dialogOpen && result.value.state === "connected") {
+      readId.current += 1;
+      setAttempt(null);
+      setDialogOpen(false);
+      setCallbackUrl("");
+      toastManager.add({
+        type: "success",
+        title: gt("Signed in to {server}", { server: entry.name }),
+      });
+      return;
+    }
+    if (!dialogOpen && result.value.state !== "pending") setAttempt(null);
   });
 
   useLiveRefresh(entry.blocked === null ? () => void refreshStatus() : null, {
@@ -191,6 +205,7 @@ export function SharedMcpServerSignIn({
   });
 
   const applyStatus = (next: SharedMcpOAuthStatus) => {
+    readId.current += 1;
     setStatus(next);
     setStatusError(null);
     if (next.state !== "pending") setAttempt(null);
@@ -342,6 +357,12 @@ export function SharedMcpServerSignIn({
   const busy = phase !== "idle";
   const waiting = status === null && statusError === null && blocked === null;
   const url = attempt?.authorizationUrl ?? null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the browser finishes sign-in on the server, and nothing pushes that status to this dialog
+  useEffect(() => {
+    if (!dialogOpen || url === null) return;
+    const timer = setInterval(() => void refreshStatus(true), 500);
+    return () => clearInterval(timer);
+  }, [dialogOpen, url]);
   const expiry =
     status?.state === "connected" && status.expiresAt !== null
       ? formatExpiresInLabel(new Date(status.expiresAt).toISOString())
@@ -436,10 +457,7 @@ export function SharedMcpServerSignIn({
           <DialogHeader>
             <DialogTitle>{gt("Sign in to {server}", { server: entry.name })}</DialogTitle>
             <DialogDescription>
-              <T>
-                Approve access in your browser. It then opens a page that may not load: copy that
-                page's address and paste it here.
-              </T>
+              <T>Approve access in your browser. This dialog closes when you are signed in.</T>
             </DialogDescription>
           </DialogHeader>
           <DialogPanel>
@@ -478,7 +496,7 @@ export function SharedMcpServerSignIn({
                   </Button>
                 </div>
                 <label className="grid gap-1.5 text-sm">
-                  <T>Address of the page your browser opened</T>
+                  <T>Fallback for a remote or headless browser: paste the address it opened</T>
                   <Input
                     inputMode="url"
                     autoComplete="off"

@@ -6,7 +6,9 @@ in a private card, and T3 Code keeps the key in its secret store, never in setti
 the environment's `<t3-home>/userdata/settings.json` (`~/.t3/userdata/settings.json` by default)
 yourself. T3 Code reads the file as soon as it's saved. Agent sessions get the change when they
 next start. Sign in to an HTTP server from Settings → MCP servers. That sign-in stays on the
-server and is shared by the agents on the environment. A server that already sends an
+server and is shared by the agents on the environment. Approving access in the browser finishes
+the sign-in; close that tab and return to Settings. If the browser is on another computer, or has
+no display, paste the address it opened into the fallback field. A server that already sends an
 Authorization header, or whose address uses a variable, keeps working as written and is not signed
 in here.
 

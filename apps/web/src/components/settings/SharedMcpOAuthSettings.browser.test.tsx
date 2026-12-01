@@ -42,28 +42,34 @@ vi.mock(import("../../state/use-atom-command"), (() => ({
   useAtomCommand: (command: { label: string }) => async (value: { input: unknown }) => {
     setup.calls.push({ label: command.label, input: value.input });
     if (command.label === "start") {
-      return {
-        _tag: "Success",
-        value: {
-          connectionId: "connection-1",
-          state: "pending",
-          expiresAt: null,
-          attemptId: "attempt-1",
-          authorizationUrl: "https://auth.example.test/authorize",
-        },
+      setup.status = {
+        connectionId: "connection-1",
+        state: "pending",
+        expiresAt: null,
+        attemptId: "attempt-1",
+        authorizationUrl: "https://auth.example.test/authorize",
       };
+      return { _tag: "Success", value: setup.status };
     }
     if (command.label === "complete") {
-      return {
-        _tag: "Success",
-        value: { connectionId: "connection-1", state: "connected", expiresAt: null },
+      setup.status = {
+        connectionId: "connection-1",
+        state: "connected",
+        expiresAt: null,
+        attemptId: null,
+        authorizationUrl: null,
       };
+      return { _tag: "Success", value: setup.status };
     }
     if (command.label === "cancel" || command.label === "disconnect") {
-      return {
-        _tag: "Success",
-        value: { connectionId: "connection-1", state: "signed_out", expiresAt: null },
+      setup.status = {
+        connectionId: "connection-1",
+        state: "signed_out",
+        expiresAt: null,
+        attemptId: null,
+        authorizationUrl: null,
       };
+      return { _tag: "Success", value: setup.status };
     }
     return { _tag: "Success", value: setup.status };
   },
@@ -123,7 +129,9 @@ it("signs in from the pasted callback, then disconnects", async () => {
   await expect.element(screen.getByText("Waiting for sign-in")).toBeInTheDocument();
   await userEvent.click(page.getByRole("button", { name: "Open sign-in page" }));
   expect(setup.openExternal).toHaveBeenCalledWith("https://auth.example.test/authorize");
-  const callback = page.getByRole("textbox", { name: "Address of the page your browser opened" });
+  const callback = page.getByRole("textbox", {
+    name: "Fallback for a remote or headless browser: paste the address it opened",
+  });
   await userEvent.fill(
     callback,
     "http://127.0.0.1:3773/oauth/shared-mcp/callback?code=synthetic&state=synthetic",
@@ -145,6 +153,31 @@ it("signs in from the pasted callback, then disconnects", async () => {
     "complete",
     "disconnect",
   ]);
+});
+
+it("closes as connected when sign-in finishes without pasting", async () => {
+  setup.allowed = true;
+  setup.calls = [];
+  setup.status = {
+    connectionId: null,
+    state: "signed_out",
+    expiresAt: null,
+    attemptId: null,
+    authorizationUrl: null,
+  };
+  await using screen = await renderRow(entry());
+  await userEvent.click(screen.getByRole("button", { name: "Sign in to tracker" }));
+  await expect.element(page.getByRole("dialog")).toBeInTheDocument();
+  setup.status = {
+    connectionId: "connection-1",
+    state: "connected",
+    expiresAt: null,
+    attemptId: null,
+    authorizationUrl: null,
+  };
+  await expect.element(screen.getByText("Connected")).toBeInTheDocument();
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  expect(setup.calls.some((call) => call.label === "complete")).toBe(false);
 });
 
 it("cancels a pending sign-in that was started earlier", async () => {

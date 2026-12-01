@@ -44,11 +44,14 @@ const Envelope = z.object({
 type Envelope = z.infer<typeof Envelope>;
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const isSharedMcpOAuthError = Schema.is(SharedMcpOAuthError);
+/** Loopback path the browser is sent back to. The route and the redirect URI share it. */
+export const SHARED_MCP_OAUTH_CALLBACK_PATH = "/oauth/shared-mcp/callback";
 interface Pending {
   readonly attemptId: string;
   readonly state: string;
   readonly deadline: number;
   readonly protocol: Protocol.ProtocolAttempt;
+  readonly target: SharedMcpOAuthTarget;
 }
 
 export class SharedMcpOAuth extends Context.Service<
@@ -65,6 +68,12 @@ export class SharedMcpOAuth extends Context.Service<
     readonly complete: (
       input: SharedMcpOAuthCompleteInput,
     ) => Effect.Effect<SharedMcpOAuthStatus, SharedMcpOAuthError>;
+    /**
+     * Completes the pending attempt whose `state` is in this callback URL.
+     * State, PKCE and resource checks stay in `complete`. True only when that
+     * attempt is now connected.
+     */
+    readonly completeCallback: (callbackUrl: string) => Effect.Effect<boolean>;
     readonly cancel: (
       input: SharedMcpOAuthAttemptInput,
     ) => Effect.Effect<SharedMcpOAuthStatus, SharedMcpOAuthError>;
@@ -263,14 +272,14 @@ const make = Effect.gen(function* () {
           return { ...view(id, envelope, now), attemptId: null, authorizationUrl: null };
         const attemptId = yield* random.uuidV4();
         const state = base64UrlEncode(yield* random.randomBytes(32));
-        const redirectUri = `http://127.0.0.1:${config.port > 0 ? config.port : 3773}/oauth/shared-mcp/callback`;
+        const redirectUri = `http://127.0.0.1:${config.port > 0 ? config.port : 3773}${SHARED_MCP_OAUTH_CALLBACK_PATH}`;
         const result = yield* protocol.begin({
           resource: current.transport.url,
           redirectUri,
           state,
         });
         yield* definition(target, id);
-        pending.set(id, { attemptId, state, deadline: now + 600_000, protocol: result });
+        pending.set(id, { attemptId, state, deadline: now + 600_000, protocol: result, target });
         return {
           connectionId: id,
           state: "pending" as const,
@@ -344,6 +353,36 @@ const make = Effect.gen(function* () {
       }),
     ),
   );
+  const callbackState = (callbackUrl: string): string | undefined => {
+    let url: URL;
+    try {
+      url = new URL(callbackUrl);
+    } catch {
+      return undefined;
+    }
+    const states = url.searchParams.getAll("state");
+    const state = states.length === 1 ? states[0] : undefined;
+    return state === undefined || state.length === 0 ? undefined : state;
+  };
+  const completeCallback = Effect.fn("SharedMcpOAuth.completeCallback")(function* (
+    callbackUrl: string,
+  ) {
+    const state = callbackState(callbackUrl);
+    if (state === undefined) return false;
+    const matches = [];
+    for (const [connectionId, attempt] of pending) {
+      if (attempt.state === state) matches.push({ connectionId, attempt });
+    }
+    const match = matches[0];
+    if (matches.length !== 1 || match === undefined) return false;
+    const status = yield* complete({
+      ...match.attempt.target,
+      connectionId: match.connectionId,
+      attemptId: match.attempt.attemptId,
+      callbackUrl,
+    }).pipe(Effect.option);
+    return Option.isSome(status) && status.value.state === "connected";
+  });
   const cancel = Effect.fn("SharedMcpOAuth.cancel")((input: SharedMcpOAuthAttemptInput) =>
     withLock(
       input.connectionId,
@@ -458,6 +497,7 @@ const make = Effect.gen(function* () {
     status,
     start,
     complete,
+    completeCallback,
     cancel,
     disconnect,
     resolve,

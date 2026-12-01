@@ -3869,6 +3869,8 @@
   "f91296e641fed934": "Open sign-in page",
   "2d951e0612bc14d6": "Copy link",
   "880d3e6e7ff86899": "Address of the page your browser opened",
+  "56e547998b8a6573": "Approve access in your browser. This dialog closes when you are signed in.",
+  "b737fd0045a320a1": "Fallback for a remote or headless browser: paste the address it opened",
   "e52585cdfcf317cf": "Finish sign-in",
   "9cc6288e83305ca3": "The diagram could not be rendered.",
   "74d986aed0381cb0": "The diagram renderer failed to load.",

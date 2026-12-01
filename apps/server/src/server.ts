@@ -181,6 +181,7 @@ import * as AuthHttp from "./auth/http.ts";
 import * as ReplayMarkers from "./auth/replayMarkers.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as SharedMcpOAuth from "./mcpApps/SharedMcpOAuth.ts";
+import * as SharedMcpOAuthCallback from "./mcpApps/SharedMcpOAuthCallback.ts";
 import * as SharedMcpOAuthProtocol from "./mcpApps/SharedMcpOAuthProtocol.ts";
 import * as CodexManagedTokenBroker from "./provider/CodexManagedTokenBroker.ts";
 import * as WebhookRoute from "./scheduledTasks/webhookRoute.ts";
@@ -949,6 +950,7 @@ const layerMakeRoutes = Layer.mergeAll(
     Ws.layer,
     speechStreamRouteLayer,
   ),
+  SharedMcpOAuthCallback.layer,
   Layer.merge(SharedMcpProxy.routeLayer, SharedMcpProxyLifecycle.layer).pipe(
     Layer.provide(SharedMcpProxy.layer),
     Layer.provide(ProjectionStoreV2.layer),
