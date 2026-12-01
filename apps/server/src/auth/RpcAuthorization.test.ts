@@ -40,6 +40,18 @@ import {
 import * as RpcAuthorization from "./RpcAuthorization.ts";
 
 describe("RPC authorization scopes", () => {
+  it("keeps shared MCP authorization behind provider management", () => {
+    for (const method of [
+      WS_METHODS.sharedMcpOAuthStatus,
+      WS_METHODS.sharedMcpOAuthStart,
+      WS_METHODS.sharedMcpOAuthComplete,
+      WS_METHODS.sharedMcpOAuthCancel,
+      WS_METHODS.sharedMcpOAuthDisconnect,
+    ]) {
+      expect(requiredScopeForRpcMethod(method)).toBe(AuthProvidersManageScope);
+    }
+  });
+
   it("declares exactly one scope for every RPC in the server group", () => {
     expect(new Set(Object.keys(RPC_REQUIRED_SCOPES))).toEqual(new Set(WsRpcGroup.requests.keys()));
   });
@@ -1028,4 +1040,45 @@ it.effect("requires provider management to send /logout through chat", () =>
       "manager",
     ]);
   }).pipe(Effect.scoped),
+);
+
+it.effect("shared MCP callback requires provider authority before reaching the broker", () =>
+  Effect.gen(function* () {
+    const method = WS_METHODS.sharedMcpOAuthComplete;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof method> => tag !== method,
+      ),
+    );
+    let completions = 0;
+    const handler = group.toLayerHandler(method, () =>
+      Effect.sync(() => {
+        completions++;
+        return {
+          connectionId: "connection:synthetic",
+          state: "connected" as const,
+          expiresAt: null,
+        };
+      }),
+    );
+    const input = {
+      name: "synthetic",
+      connectionId: "connection:synthetic",
+      attemptId: "attempt:synthetic",
+      callbackUrl: "http://127.0.0.1/callback?code=synthetic",
+    };
+    const reader = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handler, RpcAuthorization.layer([AuthOrchestrationReadScope]))),
+    );
+    expect(yield* reader[method](input).pipe(Effect.flip)).toMatchObject({
+      _tag: "EnvironmentAuthorizationError",
+      requiredPermission: AuthProvidersManageScope,
+    });
+    expect(completions).toBe(0);
+    const owner = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handler, RpcAuthorization.layer([AuthProvidersManageScope]))),
+    );
+    expect(yield* owner[method](input)).toMatchObject({ state: "connected" });
+    expect(completions).toBe(1);
+  }),
 );

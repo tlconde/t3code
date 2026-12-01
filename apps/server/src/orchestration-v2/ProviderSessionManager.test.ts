@@ -51,6 +51,7 @@ import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as SharedMcpOAuth from "../mcpApps/SharedMcpOAuth.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   CodexProviderCapabilitiesV2,
@@ -738,6 +739,7 @@ function layerTest(input: {
     readonly paused: Deferred.Deferred<void>;
     readonly resume: Deferred.Deferred<void>;
   };
+  readonly sharedMcpOAuthLayer?: Layer.Layer<SharedMcpOAuth.SharedMcpOAuth>;
   readonly serverSettingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
   readonly projectServiceLayer?: Layer.Layer<ProjectService.ProjectService>;
   readonly installationGateLayer?: Layer.Layer<ProviderInstallationGate.ProviderInstallationGate>;
@@ -842,6 +844,7 @@ function layerTest(input: {
           layerConfiguredMcpRegistry,
           layerTestStores,
           input.installationGateLayer ?? ProviderInstallationGate.layer,
+          ...(input.sharedMcpOAuthLayer === undefined ? [] : [input.sharedMcpOAuthLayer]),
           ...(input.serverSettingsLayer === undefined ? [] : [input.serverSettingsLayer]),
           ...(input.projectServiceLayer === undefined ? [] : [input.projectServiceLayer]),
         ),
@@ -937,6 +940,7 @@ function runBrowserAccessScenario(input: {
   readonly settingsUnreadable?: boolean;
   readonly mcpServers?: ServerSettingsType["mcpServers"];
   readonly projectMcpServers?: McpServerProjectOverrides;
+  readonly resolveSharedOAuth?: SharedMcpOAuth.SharedMcpOAuth["Service"]["resolve"];
 }) {
   return Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
@@ -987,6 +991,13 @@ function runBrowserAccessScenario(input: {
           idleTimeoutMs: 1_000,
           mcpConfigs,
           projectServiceLayer: layerProjectService,
+          ...(input.resolveSharedOAuth === undefined
+            ? {}
+            : {
+                sharedMcpOAuthLayer: Layer.mock(SharedMcpOAuth.SharedMcpOAuth)({
+                  resolve: input.resolveSharedOAuth,
+                }),
+              }),
           serverSettingsLayer: (input.settingsUnreadable === true
             ? unreadableSettings
             : (layer: ReturnType<typeof ServerSettings.layerTest>) => layer)(
@@ -3042,6 +3053,81 @@ it.effect(
         projectMcpServers: { docs: { enabled: false } },
       });
       assert.deepEqual(captured?.tools?.servers, []);
+    }),
+);
+
+it.effect("ProviderSessionManagerV2 injects shared credentials after environment expansion", () =>
+  Effect.gen(function* () {
+    const calls: unknown[] = [];
+    const captured = yield* runBrowserAccessScenario({
+      enableAgentBrowserAccess: true,
+      projectOverride: true,
+      mcpServers: {
+        managed: {
+          enabled: false,
+          transport: {
+            type: "http",
+            url: "https://mcp.example.test/mcp?workspace=synthetic",
+            headers: [],
+            oauth: { connectionId: "connection:synthetic" },
+          },
+        },
+      },
+      toolOverrides: { mcpServers: { managed: true }, skills: {} },
+      resolveSharedOAuth: (target, id) =>
+        Effect.sync(() => {
+          calls.push({ target, id });
+          return Option.some("literal-${DO_NOT_EXPAND}");
+        }),
+    });
+    assert.deepEqual(calls, [
+      {
+        target: { name: "managed", projectId: "project-provider-session-manager-browser-access" },
+        id: "connection:synthetic",
+      },
+    ]);
+    assert.deepEqual(captured?.tools?.servers, [
+      {
+        name: "managed",
+        transport: {
+          type: "http",
+          url: "https://mcp.example.test/mcp?workspace=synthetic",
+          headers: [
+            { name: "Authorization", value: "Bearer literal-${DO_NOT_EXPAND}", sensitive: true },
+          ],
+        },
+      },
+    ]);
+  }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 withholds shared OAuth servers without the credential owner",
+  () =>
+    Effect.gen(function* () {
+      const captured = yield* runBrowserAccessScenario({
+        enableAgentBrowserAccess: true,
+        projectOverride: true,
+        mcpServers: {
+          managed: {
+            enabled: true,
+            transport: {
+              type: "http",
+              url: "https://mcp.example.test/mcp?workspace=synthetic",
+              headers: [],
+              oauth: { connectionId: "connection:synthetic" },
+            },
+          },
+          native: {
+            enabled: true,
+            transport: { type: "http", url: "https://native.example.test/mcp", headers: [] },
+          },
+        },
+      });
+      assert.deepEqual(
+        captured?.tools?.servers.map((server) => server.name),
+        ["native"],
+      );
     }),
 );
 

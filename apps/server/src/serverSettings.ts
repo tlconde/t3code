@@ -1,5 +1,7 @@
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import {
   DEFAULT_SERVER_SETTINGS,
+  type SharedMcpOAuthTarget,
   type McpServerName,
   type McpServerProjectOverride,
   ModelSelection,
@@ -25,6 +27,11 @@ import {
   type SecretReference,
   withIdleCompaction,
 } from "@t3tools/contracts";
+import {
+  attachSharedMcpReference,
+  preserveSharedMcpReferences,
+  sharedMcpDefinition,
+} from "./mcpApps/sharedMcpOAuthSettings.ts";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -335,6 +342,10 @@ export class ServerSettingsService extends Context.Service<
       server: McpServerProjectOverride | null,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    readonly enableMcpOAuth: (
+      target: SharedMcpOAuthTarget,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
     readonly withSettingsSnapshot: <A, E, R>(
       use: (settings: ServerSettings) => Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | ServerSettingsError, R>;
@@ -373,10 +384,15 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
 
   const updateTestSettings = (
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
+    attachment?: SharedMcpOAuthTarget & { readonly connectionId: string },
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Ref.get(currentSettingsRef).pipe(
-        Effect.flatMap(update),
+        Effect.flatMap((current) =>
+          update(current).pipe(
+            Effect.map((next) => preserveSharedMcpReferences(current, next, attachment)),
+          ),
+        ),
         Effect.flatMap(normalizeServerSettings),
         Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
         Effect.map(resolveTextGenerationProvider),
@@ -404,6 +420,27 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       updateTestSettings((currentSettings) =>
         Effect.succeed(setProjectMcpServer(currentSettings, projectId, name, server)),
       ),
+    enableMcpOAuth: (target) =>
+      Effect.suspend(() => {
+        const connectionId = SecureRandom.uuidV4Unsafe();
+        return updateTestSettings(
+          (current) => {
+            const existing = sharedMcpDefinition(current, target);
+            if (existing?.transport.oauth !== undefined) return Effect.succeed(current);
+            const next = attachSharedMcpReference(current, target, connectionId);
+            return next === undefined
+              ? Effect.fail(
+                  new ServerSettingsError({
+                    settingsPath: "test settings",
+                    operation: "write-file",
+                    cause: new Error("Unavailable HTTP MCP connection"),
+                  }),
+                )
+              : Effect.succeed(next);
+          },
+          { ...target, connectionId },
+        );
+      }),
     withSettingsSnapshot: (use) =>
       writeSemaphore.withPermits(1)(getSettings.pipe(Effect.flatMap(use))),
     streamChanges: Stream.empty,
@@ -1392,6 +1429,7 @@ const make = Effect.gen(function* () {
   const updateAndPersistSettings = (
     patch: ServerSettingsPatch,
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
+    attachment?: SharedMcpOAuthTarget & { readonly connectionId: string },
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
@@ -1407,7 +1445,10 @@ const make = Effect.gen(function* () {
         // a removed provider's reference is cleared below rather than restored by persistence.
         const updated = withoutRedirectedSecrets(
           current,
-          withEchoedSecretReferences(current, yield* update(current)),
+          withEchoedSecretReferences(
+            current,
+            preserveSharedMcpReferences(current, yield* update(current), attachment),
+          ),
         );
         // Vet before secrets: a variable the policy hides from clients is not one they removed.
         const vetted = managed.vetWrite(current, yield* normalizeServerSettings(updated), patch);
@@ -1646,6 +1687,28 @@ const make = Effect.gen(function* () {
       updateAndPersistSettings({}, (current) =>
         Effect.succeed(setProjectMcpServer(current, projectId, name, server)),
       ),
+    enableMcpOAuth: (target) =>
+      Effect.suspend(() => {
+        const connectionId = SecureRandom.uuidV4Unsafe();
+        return updateAndPersistSettings(
+          {},
+          (current) => {
+            const existing = sharedMcpDefinition(current, target);
+            if (existing?.transport.oauth !== undefined) return Effect.succeed(current);
+            const next = attachSharedMcpReference(current, target, connectionId);
+            return next === undefined
+              ? Effect.fail(
+                  new ServerSettingsError({
+                    settingsPath,
+                    operation: "write-file",
+                    cause: new Error("Unavailable HTTP MCP connection"),
+                  }),
+                )
+              : Effect.succeed(next);
+          },
+          { ...target, connectionId },
+        );
+      }),
     withSettingsSnapshot,
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);

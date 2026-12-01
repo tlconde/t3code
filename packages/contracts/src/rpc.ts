@@ -1,4 +1,13 @@
 import {
+  SharedMcpOAuthTarget,
+  SharedMcpOAuthStartResult,
+  SharedMcpOAuthStatus,
+  SharedMcpOAuthCompleteInput,
+  SharedMcpOAuthAttemptInput,
+  SharedMcpOAuthConnectionInput,
+  SharedMcpOAuthError,
+} from "./sharedMcpOAuth.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -540,6 +549,11 @@ export const WS_METHODS = {
   providerUploadFeedback: "provider.uploadFeedback",
   providerMcpSignInStart: "provider.mcpSignIn.start",
   providerMcpSignInComplete: "provider.mcpSignIn.complete",
+  sharedMcpOAuthStatus: "sharedMcpOAuth.status",
+  sharedMcpOAuthStart: "sharedMcpOAuth.start",
+  sharedMcpOAuthComplete: "sharedMcpOAuth.complete",
+  sharedMcpOAuthCancel: "sharedMcpOAuth.cancel",
+  sharedMcpOAuthDisconnect: "sharedMcpOAuth.disconnect",
   providerAuthStart: "provider.auth.start",
   providerConsumeResetCredit: "provider.consumeResetCredit",
   providerAuthComplete: "provider.auth.complete",
@@ -1920,6 +1934,36 @@ const WsProviderMcpSignInCompleteRpc = Rpc.make(WS_METHODS.providerMcpSignInComp
   error: Schema.Union([ProviderMcpSignInError, EnvironmentAuthorizationError]),
 });
 
+const WsSharedMcpOAuthStatusRpc = Rpc.make(WS_METHODS.sharedMcpOAuthStatus, {
+  payload: SharedMcpOAuthTarget,
+  success: SharedMcpOAuthStatus,
+  error: Schema.Union([SharedMcpOAuthError, EnvironmentAuthorizationError]),
+});
+
+const WsSharedMcpOAuthStartRpc = Rpc.make(WS_METHODS.sharedMcpOAuthStart, {
+  payload: SharedMcpOAuthTarget,
+  success: SharedMcpOAuthStartResult,
+  error: Schema.Union([SharedMcpOAuthError, EnvironmentAuthorizationError]),
+});
+
+const WsSharedMcpOAuthCompleteRpc = Rpc.make(WS_METHODS.sharedMcpOAuthComplete, {
+  payload: SharedMcpOAuthCompleteInput,
+  success: SharedMcpOAuthStatus,
+  error: Schema.Union([SharedMcpOAuthError, EnvironmentAuthorizationError]),
+});
+
+const WsSharedMcpOAuthCancelRpc = Rpc.make(WS_METHODS.sharedMcpOAuthCancel, {
+  payload: SharedMcpOAuthAttemptInput,
+  success: SharedMcpOAuthStatus,
+  error: Schema.Union([SharedMcpOAuthError, EnvironmentAuthorizationError]),
+});
+
+const WsSharedMcpOAuthDisconnectRpc = Rpc.make(WS_METHODS.sharedMcpOAuthDisconnect, {
+  payload: SharedMcpOAuthConnectionInput,
+  success: SharedMcpOAuthStatus,
+  error: Schema.Union([SharedMcpOAuthError, EnvironmentAuthorizationError]),
+});
+
 const WsSubscribeVcsBranchRpc = Rpc.make(WS_METHODS.subscribeVcsBranch, {
   payload: VcsStatusInput,
   success: VcsBranchStatus,
@@ -2777,6 +2821,12 @@ export const WsRpcGroup = RpcGroup.make(
   WsProviderUploadFeedbackRpc,
   WsProviderMcpSignInStartRpc,
   WsProviderMcpSignInCompleteRpc,
+  WsSharedMcpOAuthStatusRpc,
+  WsSharedMcpOAuthStartRpc,
+  WsSharedMcpOAuthCompleteRpc,
+  WsSharedMcpOAuthCancelRpc,
+  WsSharedMcpOAuthDisconnectRpc,
+
   WsSubscribeVcsStatusRpc,
   WsSubscribeVcsBranchRpc,
   WsVcsRefreshBranchRpc,

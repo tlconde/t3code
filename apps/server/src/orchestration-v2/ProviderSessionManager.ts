@@ -15,6 +15,7 @@ import {
   OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
   type ProviderDriverKind,
+  type ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
   type RunId,
@@ -63,6 +64,8 @@ import {
 } from "@t3tools/provider-core/server/mcpSession";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { agentTools, resolveAgentTools } from "../mcp/resolveAgentTools.ts";
+import { resolveSharedMcpOAuth } from "../mcp/resolveSharedMcpOAuth.ts";
+import * as SharedMcpOAuth from "../mcpApps/SharedMcpOAuth.ts";
 import {
   environmentReferenceNames,
   expandEnvironmentReferences,
@@ -501,6 +504,7 @@ export const layerWithOptions = (
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+      const sharedMcpOAuth = yield* Effect.serviceOption(SharedMcpOAuth.SharedMcpOAuth);
       const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
       const withEnvironmentReferences = Effect.fn(
         "ProviderSessionManagerV2.withEnvironmentReferences",
@@ -553,6 +557,30 @@ export const layerWithOptions = (
             Effect.map((settings) => settings.agentFeedback.mode),
             Effect.orElseSucceed(() => "off" as const),
           );
+      const prepareTools = Effect.fn("ProviderSessionManagerV2.prepareTools")(function* (
+        threadId: ThreadId,
+        projectId: ProjectId | null,
+        tools: McpProviderSessionTools,
+      ) {
+        // A stored grant belongs to its literal resource, never an environment-expanded URL.
+        const fixedResources = agentTools(
+          tools.servers.filter(
+            (server) =>
+              !(
+                server.transport.type === "http" &&
+                server.transport.oauth !== undefined &&
+                server.transport.url.includes("${")
+              ),
+          ),
+          tools.disabledSkills,
+        );
+        const expanded = yield* withEnvironmentReferences(threadId, fixedResources);
+        return yield* resolveSharedMcpOAuth(
+          expanded,
+          projectId,
+          Option.isSome(sharedMcpOAuth) ? sharedMcpOAuth.value.resolve : undefined,
+        );
+      });
       const agentAccessSettings = Effect.fn("ProviderSessionManagerV2.agentAccessSettings")(
         function* (threadId: ThreadId) {
           if (Option.isNone(serverSettings))
@@ -583,8 +611,9 @@ export const layerWithOptions = (
                     !deviceOverridden &&
                     settings.enableAgentDeviceAccess,
                   // Project tool settings are keyed by id, so they apply without the project.
-                  tools: yield* withEnvironmentReferences(
+                  tools: yield* prepareTools(
                     threadId,
+                    thread.projectId,
                     resolveAgentTools(settings, thread.projectId, thread.toolOverrides),
                   ),
                 };
@@ -593,8 +622,9 @@ export const layerWithOptions = (
             return {
               browser: effective.enableAgentBrowserAccess,
               device: settings.enableDeviceSupport && effective.enableAgentDeviceAccess,
-              tools: yield* withEnvironmentReferences(
+              tools: yield* prepareTools(
                 threadId,
+                thread.projectId,
                 resolveAgentTools(settings, thread.projectId, thread.toolOverrides),
               ),
             };

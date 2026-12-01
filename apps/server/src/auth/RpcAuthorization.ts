@@ -78,6 +78,12 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.providerAuthComplete]: AuthProvidersManageScope,
   [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,
   [WS_METHODS.providerMcpSignInComplete]: AuthProvidersManageScope,
+  [WS_METHODS.sharedMcpOAuthStatus]: AuthProvidersManageScope,
+  [WS_METHODS.sharedMcpOAuthStart]: AuthProvidersManageScope,
+  [WS_METHODS.sharedMcpOAuthComplete]: AuthProvidersManageScope,
+  [WS_METHODS.sharedMcpOAuthCancel]: AuthProvidersManageScope,
+  [WS_METHODS.sharedMcpOAuthDisconnect]: AuthProvidersManageScope,
+
   [WS_METHODS.chatGptReconnectProfile]: AuthProvidersManageScope,
   [WS_METHODS.chatGptImportProfile]: AuthProvidersManageScope,
   [WS_METHODS.chatGptHandoffSubscribe]: AuthProvidersManageScope,

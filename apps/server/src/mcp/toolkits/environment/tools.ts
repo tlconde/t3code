@@ -110,6 +110,10 @@ const mcpServerFields = <Value extends Schema.Top>(value: Value) =>
     url: Schema.optionalKey(TrimmedNonEmptyString),
     headers: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, value)),
   });
+const McpServerRead = Schema.Struct({
+  ...mcpServerFields(McpValueRead).fields,
+  oauth: Schema.optionalKey(Schema.Struct({ connectionId: TrimmedNonEmptyString })),
+});
 const mcpShared = {
   ...shared,
   dependencies: [...shared.dependencies, SecretRequests.SecretRequests, Project.ProjectService],
@@ -123,7 +127,7 @@ const McpServersReadTool = Tool.make("t3_mcp_servers_read", {
     projectId: Schema.optional(ProjectId),
   }),
   success: Schema.Struct({
-    servers: Schema.Record(McpServerName, mcpServerFields(McpValueRead)),
+    servers: Schema.Record(McpServerName, McpServerRead),
   }),
 })
   .annotate(Tool.Readonly, true)
@@ -139,7 +143,7 @@ const McpServerUpdateTool = Tool.make("t3_mcp_server_update", {
     server: Schema.NullOr(mcpServerFields(McpValueWrite)),
   }),
   success: Schema.Struct({
-    servers: Schema.Record(McpServerName, mcpServerFields(McpValueRead)),
+    servers: Schema.Record(McpServerName, McpServerRead),
   }),
 }).annotate(Tool.Destructive, true);
 export const EnvironmentToolkit = Toolkit.make(

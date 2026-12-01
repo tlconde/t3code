@@ -47,6 +47,12 @@ const RPC_AGGREGATES = {
   [WS_METHODS.providerAuthComplete]: "provider",
   [WS_METHODS.providerMcpSignInStart]: "provider",
   [WS_METHODS.providerMcpSignInComplete]: "provider",
+  [WS_METHODS.sharedMcpOAuthStatus]: "provider",
+  [WS_METHODS.sharedMcpOAuthStart]: "provider",
+  [WS_METHODS.sharedMcpOAuthComplete]: "provider",
+  [WS_METHODS.sharedMcpOAuthCancel]: "provider",
+  [WS_METHODS.sharedMcpOAuthDisconnect]: "provider",
+
   [WS_METHODS.chatGptReconnectProfile]: "provider",
   [WS_METHODS.chatGptImportProfile]: "provider",
   [WS_METHODS.chatGptHandoffSubscribe]: "provider",

@@ -1,0 +1,571 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
+import {
+  EnvironmentId,
+  McpServerName,
+  ProjectId,
+  SharedMcpOAuthError,
+  type SharedMcpOAuthTarget,
+} from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
+import * as Config from "../config.ts";
+import * as Environment from "../environment/ServerEnvironment.ts";
+import * as Settings from "../serverSettings.ts";
+import * as Secrets from "../auth/ServerSecretStore.ts";
+import * as Protocol from "./SharedMcpOAuthProtocol.ts";
+import * as Shared from "./SharedMcpOAuth.ts";
+
+const target = { name: McpServerName.make("hq") };
+const resource = "https://mcp.example.test/mcp?intent=one";
+const transport = { type: "http" as const, url: resource, headers: [] };
+const config = Config.layerTest(process.cwd(), { prefix: "shared-oauth-test-" });
+const base = Layer.mergeAll(
+  Settings.layerTest({ mcpServers: { hq: { enabled: true, transport } } }),
+  config,
+  Secrets.layer.pipe(Layer.provide(config)),
+  Layer.succeed(Environment.ServerEnvironmentIdentity, {
+    getEnvironmentId: Effect.succeed(EnvironmentId.make("synthetic")),
+  }),
+).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+const fixture = Effect.gen(function* () {
+  const attempts: Array<{ state: string; redirectUri: string }> = [];
+  let exchanges = 0;
+  let issuerRequired = false;
+  let exchangeWait: Effect.Effect<void> = Effect.void;
+  const exchangeEntered = yield* Deferred.make<void>();
+  let refreshes = 0;
+  let refuseRefresh = false;
+  let refreshWait: Effect.Effect<void> = Effect.void;
+  const refreshEntered = yield* Deferred.make<void>();
+  const protocol = Protocol.SharedMcpOAuthProtocol.of({
+    begin: ({ resource: uri, redirectUri, state }) =>
+      Effect.sync(() => {
+        attempts.push({ state, redirectUri });
+        return {
+          binding: {
+            resource: uri,
+            issuer: "https://auth.example.test",
+            redirectUri,
+            metadata: {
+              issuer: "https://auth.example.test",
+              authorization_endpoint: "https://auth.example.test/authorize",
+              token_endpoint: "https://auth.example.test/token",
+              response_types_supported: ["code"],
+              authorization_response_iss_parameter_supported: issuerRequired,
+            },
+            client: { client_id: "synthetic-client", redirect_uris: [redirectUri] },
+          },
+          verifier: "synthetic-verifier",
+          authorizationUrl: `https://auth.example.test/authorize?state=${state}`,
+        };
+      }),
+    exchange: () =>
+      Effect.gen(function* () {
+        exchanges++;
+        yield* Deferred.succeed(exchangeEntered, undefined);
+        yield* exchangeWait;
+        return {
+          access_token: "synthetic-access",
+          refresh_token: "synthetic-refresh",
+          token_type: "Bearer",
+          expires_in: 120,
+        };
+      }),
+    refresh: (_binding, token) =>
+      Effect.gen(function* () {
+        refreshes++;
+        assert.equal(token, "synthetic-refresh");
+        yield* Deferred.succeed(refreshEntered, undefined);
+        yield* refreshWait;
+        if (refuseRefresh) return yield* new SharedMcpOAuthError({ reason: "protocol" });
+        return {
+          access_token: "synthetic-rotated",
+          refresh_token: "synthetic-refresh-2",
+          token_type: "Bearer",
+          expires_in: 120,
+        };
+      }),
+  });
+  const create = Effect.service(Shared.SharedMcpOAuth).pipe(
+    Effect.provide(Shared.layer),
+    Effect.provideService(Protocol.SharedMcpOAuthProtocol, protocol),
+  );
+  const service = yield* create;
+  const callback = () => {
+    const attempt = attempts.at(-1)!;
+    return `${attempt.redirectUri}?state=${attempt.state}&code=synthetic-code&iss=${encodeURIComponent("https://auth.example.test")}`;
+  };
+  const connect = Effect.fnUntraced(function* (at: SharedMcpOAuthTarget = target) {
+    const started = yield* service.start(at);
+    assert.isNotNull(started.connectionId);
+    assert.isNotNull(started.attemptId);
+    const input = {
+      ...at,
+      connectionId: started.connectionId!,
+      attemptId: started.attemptId!,
+      callbackUrl: callback(),
+    };
+    yield* service.complete(input);
+    return input;
+  });
+  return {
+    service,
+    create,
+    connect,
+    callback,
+    attempts,
+    requireIssuer: () => {
+      issuerRequired = true;
+    },
+    blockExchange: (wait: Effect.Effect<void>) => {
+      exchangeWait = wait;
+    },
+    exchangeEntered,
+    counts: () => ({ exchanges, refreshes }),
+    refuseRefresh: () => {
+      refuseRefresh = true;
+    },
+    blockRefresh: (wait: Effect.Effect<void>) => {
+      refreshWait = wait;
+    },
+    refreshEntered,
+  };
+});
+
+it.effect(
+  "one consent survives new service instances and never exposes tokens in public status",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      assert.equal((yield* f.service.status(target)).state, "unmanaged");
+      const connected = yield* f.connect();
+      const reopened = yield* f.create;
+      const state = yield* reopened.status(target);
+      assert.equal(state.state, "connected");
+      assert.notInclude(JSON.stringify(state), "synthetic-access");
+      assert.equal(
+        Option.getOrNull(yield* reopened.resolve(target, connected.connectionId)),
+        "synthetic-access",
+      );
+      const same = yield* reopened.start(target);
+      assert.isNull(same.authorizationUrl);
+      assert.deepEqual(f.counts(), { exchanges: 1, refreshes: 0 });
+    }).pipe(Effect.provide(base)),
+);
+
+it.effect(
+  "wrong callbacks do not consume pending consent; identical completion does not exchange twice",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const start = yield* f.service.start(target);
+      assert.deepEqual(yield* f.service.start(target), start);
+      const input = {
+        ...target,
+        connectionId: start.connectionId!,
+        attemptId: start.attemptId!,
+        callbackUrl: f.callback(),
+      };
+      for (const url of [
+        input.callbackUrl + "&code=duplicate",
+        input.callbackUrl.replace("synthetic-code", ""),
+        input.callbackUrl.replace(
+          "iss=https%3A%2F%2Fauth.example.test",
+          "iss=https%3A%2F%2Fother.test",
+        ),
+        input.callbackUrl + "&error=",
+      ]) {
+        const error = yield* f.service.complete({ ...input, callbackUrl: url }).pipe(Effect.flip);
+        assert.equal(error.reason, "invalid_callback");
+      }
+      yield* Effect.all([f.service.complete(input), f.service.complete(input)], {
+        concurrency: "unbounded",
+      });
+      assert.equal(f.counts().exchanges, 1);
+    }).pipe(Effect.provide(base)),
+);
+
+it.effect(
+  "expired and cancelled attempts cannot complete; pending consent does not survive restart",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const first = yield* f.service.start(target);
+      yield* f.service.cancel({
+        ...target,
+        connectionId: first.connectionId!,
+        attemptId: first.attemptId!,
+      });
+      assert.equal(
+        (yield* f.service
+          .complete({
+            ...target,
+            connectionId: first.connectionId!,
+            attemptId: first.attemptId!,
+            callbackUrl: f.callback(),
+          })
+          .pipe(Effect.flip)).reason,
+        "expired",
+      );
+      const second = yield* f.service.start(target);
+      const fresh = yield* f.create;
+      assert.equal(
+        (yield* fresh
+          .complete({
+            ...target,
+            connectionId: second.connectionId!,
+            attemptId: second.attemptId!,
+            callbackUrl: f.callback(),
+          })
+          .pipe(Effect.flip)).reason,
+        "expired",
+      );
+      yield* TestClock.adjust("11 minutes");
+      assert.equal((yield* f.service.status(target)).state, "signed_out");
+      assert.equal(
+        (yield* f.service
+          .complete({
+            ...target,
+            connectionId: second.connectionId!,
+            attemptId: second.attemptId!,
+            callbackUrl: f.callback(),
+          })
+          .pipe(Effect.flip)).reason,
+        "expired",
+      );
+      assert.equal(f.counts().exchanges, 0);
+    }).pipe(Effect.provide(base)),
+);
+
+it.effect("concurrent chats share one rotating refresh and restart keeps its replacement", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const connected = yield* f.connect();
+    yield* TestClock.adjust("100 seconds");
+    const done = yield* Deferred.make<void>();
+    f.blockRefresh(Deferred.await(done));
+    const one = yield* f.service.resolve(target, connected.connectionId).pipe(Effect.forkChild);
+    yield* Deferred.await(f.refreshEntered);
+    const two = yield* f.service.resolve(target, connected.connectionId).pipe(Effect.forkChild);
+    yield* Deferred.succeed(done, undefined);
+    for (const fiber of [one, two])
+      assert.equal(Option.getOrNull(yield* Fiber.join(fiber)), "synthetic-rotated");
+    const fresh = yield* f.create;
+    assert.equal(
+      Option.getOrNull(yield* fresh.resolve(target, connected.connectionId)),
+      "synthetic-rotated",
+    );
+    assert.equal(f.counts().refreshes, 1);
+  }).pipe(Effect.provide(base)),
+);
+
+it.effect("a lost rotating response is durable and never replays the old refresh token", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const connected = yield* f.connect();
+    f.refuseRefresh();
+    yield* TestClock.adjust("100 seconds");
+    assert.isTrue(Option.isNone(yield* f.service.resolve(target, connected.connectionId)));
+    const fresh = yield* f.create;
+    assert.isTrue(Option.isNone(yield* fresh.resolve(target, connected.connectionId)));
+    assert.equal((yield* fresh.status(target)).state, "reauth_required");
+    assert.equal(f.counts().refreshes, 1);
+  }).pipe(Effect.provide(base)),
+);
+
+it.effect("delete/recreate and project overrides cannot borrow an old grant", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const settings = yield* Settings.ServerSettingsService;
+    const connected = yield* f.connect();
+    const captured = (yield* settings.getSettings).mcpServers.hq!;
+    yield* settings.updateSettings({ mcpServers: { hq: null } });
+    yield* settings.updateSettings({ mcpServers: { hq: captured } });
+    assert.equal((yield* f.service.status(target)).state, "unmanaged");
+    assert.equal(
+      (yield* f.service.resolve(target, connected.connectionId).pipe(Effect.flip)).reason,
+      "changed",
+    );
+    const next = yield* f.connect();
+    assert.notEqual(next.connectionId, connected.connectionId);
+    const projectId = ProjectId.make("synthetic-project");
+    yield* settings.updateProjectMcpServer(projectId, target.name, {
+      enabled: true,
+      transport: (yield* settings.getSettings).mcpServers.hq!.transport,
+    });
+    assert.equal((yield* f.service.status({ ...target, projectId })).state, "unmanaged");
+    const project = yield* f.connect({ ...target, projectId });
+    assert.notEqual(project.connectionId, next.connectionId);
+  }).pipe(Effect.provide(base)),
+);
+
+it.effect(
+  "disconnect keeps managed mode but prevents future credentials and old callback reuse",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const connected = yield* f.connect();
+      yield* f.service.disconnect(connected);
+      assert.equal((yield* f.service.status(target)).state, "signed_out");
+      assert.isTrue(Option.isNone(yield* f.service.resolve(target, connected.connectionId)));
+      assert.equal((yield* f.service.complete(connected).pipe(Effect.flip)).reason, "expired");
+    }).pipe(Effect.provide(base)),
+);
+
+it.effect("settings replacement during exchange cannot attach the late result", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const settings = yield* Settings.ServerSettingsService;
+    const started = yield* f.service.start(target);
+    const done = yield* Deferred.make<void>();
+    f.blockExchange(Deferred.await(done));
+    const completing = yield* f.service
+      .complete({
+        ...target,
+        connectionId: started.connectionId!,
+        attemptId: started.attemptId!,
+        callbackUrl: f.callback(),
+      })
+      .pipe(Effect.flip, Effect.forkChild);
+    yield* Deferred.await(f.exchangeEntered);
+    yield* settings.updateSettings({
+      mcpServers: {
+        hq: {
+          enabled: true,
+          transport: { ...transport, url: "https://mcp.example.test/mcp?intent=two" },
+        },
+      },
+    });
+    yield* Deferred.succeed(done, undefined);
+    assert.equal((yield* Fiber.join(completing)).reason, "changed");
+    assert.equal(f.counts().exchanges, 1);
+  }).pipe(Effect.provide(base)),
+);
+
+it.effect("a crash marker stays unusable and disconnect clears credential material", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const connected = yield* f.connect();
+    const secrets = yield* Secrets.ServerSecretStore;
+    const key = `mcp-oauth-${connected.connectionId}`;
+    const bytes = Option.getOrThrow(yield* secrets.get(key));
+    const record = JSON.parse(new TextDecoder().decode(bytes));
+    record.state = "refreshing";
+    yield* secrets.set(key, new TextEncoder().encode(JSON.stringify(record)));
+    const fresh = yield* f.create;
+    assert.isTrue(Option.isNone(yield* fresh.resolve(target, connected.connectionId)));
+    assert.equal(f.counts().refreshes, 0);
+    yield* fresh.disconnect(connected);
+    const after = new TextDecoder().decode(Option.getOrThrow(yield* secrets.get(key)));
+    assert.notInclude(after, "synthetic-access");
+    assert.notInclude(after, "synthetic-refresh");
+  }).pipe(Effect.provide(base)),
+);
+
+it.effect("explicit header authorization and interpolated resources cannot opt in", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const settings = yield* Settings.ServerSettingsService;
+    for (const unsafe of [
+      { ...transport, url: "https://mcp.example.test/${WORKSPACE}" },
+      {
+        ...transport,
+        headers: [{ name: "AUTHORIZATION", value: "synthetic-explicit", sensitive: true }],
+      },
+    ]) {
+      yield* settings.updateSettings({ mcpServers: { hq: { enabled: true, transport: unsafe } } });
+      assert.equal((yield* f.service.start(target).pipe(Effect.flip)).reason, "unavailable");
+    }
+    assert.lengthOf(f.attempts, 0);
+  }).pipe(Effect.provide(base)),
+);
+
+it.effect(
+  "issuer response is required only when advertised and is always checked when present",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const started = yield* f.service.start(target);
+      const callback = new URL(f.callback());
+      callback.searchParams.delete("iss");
+      yield* f.service.complete({
+        ...target,
+        connectionId: started.connectionId!,
+        attemptId: started.attemptId!,
+        callbackUrl: callback.href,
+      });
+      yield* f.service.disconnect({ ...target, connectionId: started.connectionId! });
+      f.requireIssuer();
+      const again = yield* f.service.start(target);
+      const missing = new URL(f.callback());
+      missing.searchParams.delete("iss");
+      const input = {
+        ...target,
+        connectionId: again.connectionId!,
+        attemptId: again.attemptId!,
+        callbackUrl: missing.href,
+      };
+      assert.equal((yield* f.service.complete(input).pipe(Effect.flip)).reason, "invalid_callback");
+      yield* f.service.complete({ ...input, callbackUrl: f.callback() });
+      assert.equal(f.counts().exchanges, 2);
+    }).pipe(Effect.provide(base)),
+);
+
+it.effect("a failed durable refresh marker sends no network request", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const connected = yield* f.connect();
+    const store = yield* Secrets.ServerSecretStore;
+    yield* TestClock.adjust("100 seconds");
+    const denied = yield* f.create.pipe(
+      Effect.provideService(Secrets.ServerSecretStore, {
+        ...store,
+        set: (name, value) =>
+          JSON.parse(new TextDecoder().decode(value)).state === "refreshing"
+            ? Effect.fail(
+                new Secrets.SecretStorePersistError({
+                  resource: "synthetic-marker",
+                  cause: new Error("Synthetic storage refusal"),
+                }),
+              )
+            : store.set(name, value),
+      }),
+    );
+    assert.equal(
+      (yield* denied.resolve(target, connected.connectionId).pipe(Effect.flip)).reason,
+      "storage",
+    );
+    assert.equal(f.counts().refreshes, 0);
+  }).pipe(Effect.provide(base)),
+);
+
+it.effect("failed persistence after token rotation never replays the consumed refresh token", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const connected = yield* f.connect();
+    const store = yield* Secrets.ServerSecretStore;
+    yield* TestClock.adjust("100 seconds");
+    const denied = yield* f.create.pipe(
+      Effect.provideService(Secrets.ServerSecretStore, {
+        ...store,
+        set: (name, value) =>
+          JSON.parse(new TextDecoder().decode(value)).tokens?.access_token === "synthetic-rotated"
+            ? Effect.fail(
+                new Secrets.SecretStorePersistError({
+                  resource: "synthetic-rotation",
+                  cause: new Error("Synthetic storage refusal"),
+                }),
+              )
+            : store.set(name, value),
+      }),
+    );
+    assert.equal(
+      (yield* denied.resolve(target, connected.connectionId).pipe(Effect.flip)).reason,
+      "storage",
+    );
+    const fresh = yield* f.create;
+    assert.isTrue(Option.isNone(yield* fresh.resolve(target, connected.connectionId)));
+    assert.equal((yield* fresh.status(target)).state, "reauth_required");
+    assert.equal(f.counts().refreshes, 1);
+  }).pipe(Effect.provide(base)),
+);
+
+it.effect("replacement during refresh cannot publish the rotated token to a new endpoint", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const connected = yield* f.connect();
+    yield* TestClock.adjust("100 seconds");
+    const done = yield* Deferred.make<void>();
+    f.blockRefresh(Deferred.await(done));
+    const refreshing = yield* f.service
+      .resolve(target, connected.connectionId)
+      .pipe(Effect.flip, Effect.forkChild);
+    yield* Deferred.await(f.refreshEntered);
+    const settings = yield* Settings.ServerSettingsService;
+    yield* settings.updateSettings({
+      mcpServers: {
+        hq: {
+          enabled: true,
+          transport: { ...transport, url: "https://mcp.example.test/mcp?intent=other" },
+        },
+      },
+    });
+    yield* Deferred.succeed(done, undefined);
+    assert.equal((yield* Fiber.join(refreshing)).reason, "changed");
+    assert.equal((yield* f.service.status(target)).state, "unmanaged");
+  }).pipe(Effect.provide(base)),
+);
+
+it.effect(
+  "an enabled-only project override inherits its environment grant without cloning it",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const connected = yield* f.connect();
+      const settings = yield* Settings.ServerSettingsService;
+      const projectId = ProjectId.make("synthetic-project");
+      yield* settings.updateProjectMcpServer(projectId, target.name, { enabled: true });
+      assert.equal(
+        (yield* f.service.start({ ...target, projectId })).connectionId,
+        connected.connectionId,
+      );
+      assert.notProperty(
+        (yield* settings.getSettings).projectSettingsOverrides[projectId]!.mcpServers!.hq!,
+        "transport",
+      );
+      assert.equal(
+        Option.getOrNull(
+          yield* f.service.resolve({ ...target, projectId }, connected.connectionId),
+        ),
+        "synthetic-access",
+      );
+    }).pipe(Effect.provide(base)),
+);
+
+it.effect("a copied grant envelope cannot cross environment identity", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const connected = yield* f.connect();
+    const store = yield* Secrets.ServerSecretStore;
+    const key = `mcp-oauth-${connected.connectionId}`;
+    const value = JSON.parse(new TextDecoder().decode(Option.getOrThrow(yield* store.get(key))));
+    value.environmentId = "other-synthetic-environment";
+    yield* store.set(key, new TextEncoder().encode(JSON.stringify(value)));
+    assert.equal(
+      (yield* f.service.resolve(target, connected.connectionId).pipe(Effect.flip)).reason,
+      "changed",
+    );
+    assert.equal(f.counts().refreshes, 0);
+  }).pipe(Effect.provide(base)),
+);
+
+it.effect(
+  "an unknown token lifetime stays unknown and explicit disconnect permits new consent",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const connected = yield* f.connect();
+      const store = yield* Secrets.ServerSecretStore;
+      const key = `mcp-oauth-${connected.connectionId}`;
+      const value = JSON.parse(new TextDecoder().decode(Option.getOrThrow(yield* store.get(key))));
+      delete value.tokens.expires_in;
+      value.expiresAt = null;
+      yield* store.set(key, new TextEncoder().encode(JSON.stringify(value)));
+      yield* TestClock.adjust("10 days");
+      assert.isNull((yield* f.service.status(target)).expiresAt);
+      assert.equal(
+        Option.getOrNull(yield* f.service.resolve(target, connected.connectionId)),
+        "synthetic-access",
+      );
+      assert.equal(f.counts().refreshes, 0);
+      yield* f.service.disconnect(connected);
+      assert.isNotNull((yield* f.service.start(target)).authorizationUrl);
+    }).pipe(Effect.provide(base)),
+);

@@ -23,6 +23,12 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // An MCP sign-in stores a credential for the agent, as an account sign-in does.
   [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,
   [WS_METHODS.providerMcpSignInComplete]: AuthProvidersManageScope,
+  [WS_METHODS.sharedMcpOAuthStatus]: AuthProvidersManageScope,
+  [WS_METHODS.sharedMcpOAuthStart]: AuthProvidersManageScope,
+  [WS_METHODS.sharedMcpOAuthComplete]: AuthProvidersManageScope,
+  [WS_METHODS.sharedMcpOAuthCancel]: AuthProvidersManageScope,
+  [WS_METHODS.sharedMcpOAuthDisconnect]: AuthProvidersManageScope,
+
   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
   // Stopping a server signals its processes, as closing a terminal does.
   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,

@@ -66,7 +66,12 @@ function mcpServersView(servers: { readonly [name: string]: McpServerEntry }) {
                 args: transport.args,
                 env: values(transport.env),
               }
-            : { enabled, url: transport.url, headers: values(transport.headers) },
+            : {
+                enabled,
+                url: transport.url,
+                headers: values(transport.headers),
+                ...(transport.oauth === undefined ? {} : { oauth: transport.oauth }),
+              },
       ]),
     ),
   };

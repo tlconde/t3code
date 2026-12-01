@@ -69,6 +69,7 @@ export const McpHttpTransport = Schema.Struct({
   type: Schema.Literal("http"),
   url: TrimmedNonEmptyString,
   headers: Schema.Array(McpServerVariable).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  oauth: Schema.optionalKey(Schema.Struct({ connectionId: TrimmedNonEmptyString })),
 });
 export type McpHttpTransport = typeof McpHttpTransport.Type;
 
