@@ -1101,12 +1101,14 @@ interface CodexMcpSignIn {
   readonly threadId: string;
   readonly server: string;
   readonly succeeded: Deferred.Deferred<boolean>;
+  outcome?: boolean;
   phase:
     | { readonly type: "starting" }
     | {
         readonly type: "ready" | "completing";
         readonly redirectUri: string;
         readonly state: string;
+        readonly authorizationUrl: string;
       };
 }
 
@@ -5695,9 +5697,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 : [mcpSignIns.get(codexMcpSignInKey(payload.threadId, payload.name))];
             // Older Codex omits the thread: never choose between retained attempts for an alias.
             const signIn = matching.length === 1 ? matching[0] : undefined;
-            return signIn === undefined
-              ? Effect.void
-              : Deferred.succeed(signIn.succeeded, payload.success).pipe(Effect.asVoid);
+            if (signIn === undefined || signIn.outcome !== undefined) return Effect.void;
+            signIn.outcome = payload.success;
+            return Deferred.succeed(signIn.succeeded, payload.success).pipe(Effect.asVoid);
           }),
         );
 
@@ -9776,11 +9778,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   if (mcpSignIns.get(key) === signIn) mcpSignIns.delete(key);
                 });
                 return yield* Effect.gen(function* () {
-                  if (mcpSignIns.has(key)) {
-                    return yield* new ProviderMcpSignInError({
-                      server,
-                      detail: `Finish the existing sign-in to ${server} before starting another.`,
-                    });
+                  const retained = mcpSignIns.get(key);
+                  if (retained !== undefined) {
+                    if (retained.phase.type !== "ready")
+                      return yield* new ProviderMcpSignInError({
+                        server,
+                        detail: `Finish the existing sign-in to ${server} before starting another.`,
+                      });
+                    // Closing a dialog loses only its local URL. Do not start a competing login.
+                    // Only a native terminal failure releases a ready attempt; a local timer
+                    // cannot distinguish a delayed completion from a later attempt.
+                    if (retained.outcome !== false)
+                      return { authorizationUrl: retained.phase.authorizationUrl };
                   }
                   mcpSignIns.set(key, signIn);
                   // A notice can outlive its problem, as when another client signed the server in.
@@ -9807,7 +9816,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       withLoadedThread(
                         providerThread,
                         threadId,
-                        client.request("mcpServer/oauth/login", { name: server, threadId }),
+                        client.request("mcpServer/oauth/login", {
+                          name: server,
+                          threadId,
+                          timeoutSecs: 600,
+                        }),
                       ),
                     ),
                   );
@@ -9826,7 +9839,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       server,
                       detail: `Codex returned an incomplete sign-in page for ${server}. Start again.`,
                     });
-                  signIn.phase = { type: "ready", redirectUri, state };
+                  signIn.phase = { type: "ready", redirectUri, state, authorizationUrl };
                   return { authorizationUrl };
                 }).pipe(Effect.onExit((exit) => (Exit.isFailure(exit) ? forget : Effect.void)));
               },
