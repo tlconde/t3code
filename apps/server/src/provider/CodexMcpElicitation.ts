@@ -1,4 +1,9 @@
-import type { ProviderApprovalDecision, ProviderApprovalOption } from "@t3tools/contracts";
+import type {
+  OrchestrationV2UserInputQuestion,
+  ProviderApprovalDecision,
+  ProviderApprovalOption,
+  ProviderUserInputAnswers,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import type * as EffectCodexSchema from "effect-codex-app-server/schema";
 
@@ -80,8 +85,164 @@ function mcpElicitationPersistenceDecision(
 // only fields the response is built from.
 type McpElicitationResponseInput = {
   readonly mode: string;
+  readonly message?: string;
   readonly requestedSchema?: unknown;
 };
+
+const SemanticStringField = Schema.Struct({
+  type: Schema.Literal("string"),
+  title: Schema.optionalKey(Schema.String),
+  description: Schema.optionalKey(Schema.String),
+  default: Schema.optionalKey(Schema.Json),
+  enum: Schema.optionalKey(Schema.Array(Schema.String)),
+  enumNames: Schema.optionalKey(Schema.Array(Schema.String)),
+  oneOf: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ const: Schema.String, title: Schema.optionalKey(Schema.String) })),
+  ),
+  minLength: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  maxLength: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+});
+const SemanticFormSchema = Schema.Struct({
+  type: Schema.Literal("object"),
+  properties: Schema.Record(Schema.String, SemanticStringField),
+  required: Schema.optionalKey(Schema.Array(Schema.String)),
+});
+const isSemanticFormSchema = Schema.is(SemanticFormSchema);
+const formKeys = new Set([
+  "type",
+  "properties",
+  "required",
+  "additionalProperties",
+  "title",
+  "description",
+  "$schema",
+]);
+const fieldKeys = new Set([
+  "type",
+  "title",
+  "description",
+  "default",
+  "enum",
+  "enumNames",
+  "oneOf",
+  "minLength",
+  "maxLength",
+]);
+export type McpSemanticForm = {
+  readonly kind: "form";
+  readonly fields: typeof SemanticFormSchema.Type;
+  readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
+};
+
+// String choices have no reliable access-consent marker; their vocabulary never authorizes inference.
+export function describeMcpElicitationForm(
+  payload: McpElicitationResponseInput,
+): { readonly kind: "permission" | "unsupported" } | McpSemanticForm {
+  const form = mcpElicitationFormFields(payload);
+  if (
+    payload.mode !== "form" ||
+    !form ||
+    !Object.keys(form).every((key) => formKeys.has(key)) ||
+    (Object.hasOwn(form, "additionalProperties") &&
+      typeof Reflect.get(form, "additionalProperties") !== "boolean") ||
+    (Object.hasOwn(form, "type") && Reflect.get(form, "type") !== "object")
+  )
+    return { kind: "unsupported" };
+  const entries = Object.entries(form.properties ?? {});
+  const required = form.required ?? [];
+  if (required.some((key) => !Object.hasOwn(form.properties ?? {}, key)))
+    return { kind: "unsupported" };
+  const permission = entries.every(
+    ([key, field]) =>
+      field.type === "boolean" &&
+      isMcpElicitationPersistenceField(key, field) &&
+      field.enum == null &&
+      field.oneOf == null &&
+      Object.keys(field).every(
+        (key) => fieldKeys.has(key) && key !== "minLength" && key !== "maxLength",
+      ),
+  );
+  if (permission) return { kind: "permission" };
+  if (!isSemanticFormSchema(payload.requestedSchema)) return { kind: "unsupported" };
+  const fields = payload.requestedSchema;
+  const questions: OrchestrationV2UserInputQuestion[] = [];
+  for (const [key, field] of Object.entries(fields.properties)) {
+    if (
+      !key.trim() ||
+      key !== key.trim() ||
+      !Object.keys(field).every((key) => fieldKeys.has(key)) ||
+      (field.enum !== undefined && field.oneOf !== undefined) ||
+      (field.minLength !== undefined &&
+        field.maxLength !== undefined &&
+        field.minLength > field.maxLength) ||
+      field.oneOf?.some((option) =>
+        Object.keys(option).some((key) => key !== "const" && key !== "title"),
+      )
+    ) {
+      return { kind: "unsupported" };
+    }
+    const options = mcpElicitationFieldOptions(field);
+    if (
+      (field.enum !== undefined || field.oneOf !== undefined) &&
+      (options.length === 0 ||
+        options.some((option) => option.value.length === 0) ||
+        new Set(options.map((option) => option.value)).size !== options.length)
+    ) {
+      return { kind: "unsupported" };
+    }
+    const label = field.title?.trim() || key;
+    questions.push({
+      id: key,
+      header: label,
+      question: [
+        questions.length === 0 ? payload.message : undefined,
+        field.description?.trim() || label,
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+      options: options.map((option) => ({
+        value: option.value,
+        label: option.label?.trim() || option.value.trim() || JSON.stringify(option.value),
+        description: option.label?.trim() || option.value.trim() || JSON.stringify(option.value),
+      })),
+      allowCustomAnswer: options.length === 0,
+      // An empty text seed uses native verbatim editing without selecting an enum or schema default.
+      ...(options.length === 0 ? { initialAnswer: "" } : {}),
+      required: required.includes(key),
+      ...(field.minLength === undefined ? {} : { minLength: field.minLength }),
+      ...(field.maxLength === undefined ? {} : { maxLength: field.maxLength }),
+    });
+  }
+  return { kind: "form", fields, questions };
+}
+
+/** A missing, malformed or unseen answer never becomes an inferred decision. */
+export function mcpElicitationFormResponse(
+  form: McpSemanticForm,
+  answers: ProviderUserInputAnswers,
+): { readonly action: "accept"; readonly content: Record<string, string> } | undefined {
+  if (Object.keys(answers).some((key) => !Object.hasOwn(form.fields.properties, key)))
+    return undefined;
+  const content: Array<[string, string]> = [];
+  for (const [key, field] of Object.entries(form.fields.properties)) {
+    const required = form.fields.required?.includes(key) === true;
+    const value = Object.hasOwn(answers, key) ? answers[key] : undefined;
+    if (value === undefined || (!required && value === "")) {
+      if (required) return undefined;
+      continue;
+    }
+    if (
+      typeof value !== "string" ||
+      (field.minLength !== undefined && Array.from(value).length < field.minLength) ||
+      (field.maxLength !== undefined && Array.from(value).length > field.maxLength)
+    )
+      return undefined;
+    const options = mcpElicitationFieldOptions(field);
+    if (options.length > 0 && !options.some((option) => option.value === value)) return undefined;
+    content.push([key, value]);
+  }
+  return { action: "accept", content: Object.fromEntries(content) };
+}
 
 function mcpElicitationFormFields(payload: McpElicitationResponseInput) {
   if (payload.mode === "url" || !isMcpElicitationForm(payload.requestedSchema)) {

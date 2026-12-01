@@ -1,4 +1,5 @@
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -167,49 +168,77 @@ export class ServerSecretStore extends Context.Service<
 /** @public */
 export const make = Effect.gen(function* () {
   const crypto = yield* SecureRandom.SecureRandom;
+  const digest = yield* Digest.Digest;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig.ServerConfig;
 
-  yield* fileSystem.makeDirectory(serverConfig.secretsDir, { recursive: true });
-  yield* fileSystem.chmod(serverConfig.secretsDir, 0o700).pipe(
-    Effect.mapError(
-      (cause) =>
-        new SecretStoreSecureError({
-          resource: `secrets directory ${serverConfig.secretsDir}`,
-          cause,
-        }),
-    ),
-  );
+  const mcpSecretsDir = path.join(serverConfig.secretsDir, "mcp-v2");
+  for (const directory of [serverConfig.secretsDir, mcpSecretsDir]) {
+    yield* fileSystem.makeDirectory(directory, { recursive: true });
+    yield* fileSystem
+      .chmod(directory, 0o700)
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new SecretStoreSecureError({ resource: `secrets directory ${directory}`, cause }),
+        ),
+      );
+  }
 
   // Some names carry text from outside the server; one with a separator would leave the directory.
   const resolveSecretPath = (name: string): Effect.Effect<string, SecretStoreNameError> =>
     /[/\\\0]/.test(name)
       ? Effect.fail(new SecretStoreNameError({ resource: `secret ${JSON.stringify(name)}` }))
-      : Effect.succeed(path.join(serverConfig.secretsDir, `${name}.bin`));
+      : name.startsWith("mcp-")
+        ? digest
+            .digestHex(Digest.sha256, new TextEncoder().encode(name))
+            .pipe(Effect.map((hash) => path.join(mcpSecretsDir, `${hash}.bin`)))
+        : Effect.succeed(path.join(serverConfig.secretsDir, `${name}.bin`));
+  // Legacy MCP names use case-sensitive base64. A case-insensitive lookup must not borrow
+  // another alias's credential; only the exact directory entry can own the legacy value.
+  const legacyMcpPath = (name: string) =>
+    !name.startsWith("mcp-")
+      ? Effect.succeedNone
+      : fileSystem.readDirectory(serverConfig.secretsDir).pipe(
+          Effect.map((entries) =>
+            entries.includes(`${name}.bin`)
+              ? Option.some(path.join(serverConfig.secretsDir, `${name}.bin`))
+              : Option.none<string>(),
+          ),
+          Effect.catch((cause) =>
+            cause.reason._tag === "NotFound"
+              ? Effect.succeedNone
+              : Effect.fail(new SecretStoreReadError({ resource: `secret ${name}`, cause })),
+          ),
+        );
   const emptySecretRepair = yield* Semaphore.make(1);
   const isMissingOrNonEmpty = (secret: Option.Option<Uint8Array>) =>
     Option.isNone(secret) || secret.value.byteLength > 0;
 
-  const get: ServerSecretStore["Service"]["get"] = (name) =>
-    resolveSecretPath(name).pipe(
-      Effect.flatMap((secretPath) =>
-        fileSystem.readFile(secretPath).pipe(
-          Effect.map((bytes) => Option.some(Uint8Array.from(bytes))),
-          Effect.catch((cause) =>
-            cause.reason._tag === "NotFound"
-              ? Effect.succeedNone
-              : Effect.fail(
-                  new SecretStoreReadError({
-                    resource: `secret ${name}`,
-                    cause,
-                  }),
-                ),
-          ),
-        ),
+  const readAt = (name: string, secretPath: string) =>
+    fileSystem.readFile(secretPath).pipe(
+      Effect.map((bytes) => Option.some(Uint8Array.from(bytes))),
+      Effect.catch((cause) =>
+        cause.reason._tag === "NotFound"
+          ? Effect.succeedNone
+          : Effect.fail(
+              new SecretStoreReadError({
+                resource: `secret ${name}`,
+                cause,
+              }),
+            ),
       ),
-      Effect.withSpan("ServerSecretStore.get", { attributes: routineSpan }),
     );
+  const get: ServerSecretStore["Service"]["get"] = Effect.fn("ServerSecretStore.get", {
+    attributes: routineSpan,
+  })(function* (name: string) {
+    const secretPath = yield* resolveSecretPath(name);
+    const current = yield* readAt(name, secretPath);
+    if (Option.isSome(current)) return current;
+    const legacy = yield* legacyMcpPath(name);
+    return Option.isSome(legacy) ? yield* readAt(name, legacy.value) : Option.none<Uint8Array>();
+  });
 
   const set: ServerSecretStore["Service"]["set"] = (name, value) =>
     resolveSecretPath(name).pipe(
@@ -253,8 +282,23 @@ export const make = Effect.gen(function* () {
 
   // `link` publishes the fully written temp file under the final name, or fails with
   // AlreadyExists, so a concurrent reader never observes a partially written secret.
-  const create: ServerSecretStore["Service"]["create"] = (name, value) =>
-    resolveSecretPath(name).pipe(Effect.flatMap((secretPath) => createAt(name, secretPath, value)));
+  const create: ServerSecretStore["Service"]["create"] = Effect.fn("ServerSecretStore.create")(
+    function* (name: string, value: Uint8Array) {
+      const secretPath = yield* resolveSecretPath(name);
+      const legacy = yield* legacyMcpPath(name);
+      if (Option.isSome(legacy))
+        return yield* new SecretStorePersistError({
+          resource: `secret ${name}`,
+          cause: PlatformError.systemError({
+            _tag: "AlreadyExists",
+            module: "FileSystem",
+            method: "link",
+            pathOrDescriptor: legacy.value,
+          }),
+        });
+      yield* createAt(name, secretPath, value);
+    },
+  );
 
   const createAt = (name: string, secretPath: string, value: Uint8Array) =>
     crypto.uuidV4().pipe(
@@ -345,24 +389,27 @@ export const make = Effect.gen(function* () {
       Effect.withSpan("ServerSecretStore.getOrCreateRandom"),
     );
 
-  const remove: ServerSecretStore["Service"]["remove"] = (name) =>
-    resolveSecretPath(name).pipe(
-      Effect.flatMap((secretPath) =>
-        fileSystem.remove(secretPath).pipe(
-          Effect.catch((cause) =>
-            cause.reason._tag === "NotFound"
-              ? Effect.void
-              : Effect.fail(
-                  new SecretStoreRemoveError({
-                    resource: `secret ${name}`,
-                    cause,
-                  }),
-                ),
-          ),
-        ),
+  const removeAt = (name: string, secretPath: string) =>
+    fileSystem.remove(secretPath).pipe(
+      Effect.catch((cause) =>
+        cause.reason._tag === "NotFound"
+          ? Effect.void
+          : Effect.fail(
+              new SecretStoreRemoveError({
+                resource: `secret ${name}`,
+                cause,
+              }),
+            ),
       ),
-      Effect.withSpan("ServerSecretStore.remove"),
     );
+  const remove: ServerSecretStore["Service"]["remove"] = Effect.fn("ServerSecretStore.remove")(
+    function* (name: string) {
+      const secretPath = yield* resolveSecretPath(name);
+      const legacy = yield* legacyMcpPath(name);
+      if (Option.isSome(legacy)) yield* removeAt(name, legacy.value);
+      yield* removeAt(name, secretPath);
+    },
+  );
 
   return ServerSecretStore.of({
     directory: serverConfig.secretsDir,

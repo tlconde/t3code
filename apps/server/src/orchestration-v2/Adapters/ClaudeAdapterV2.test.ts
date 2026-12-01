@@ -8689,6 +8689,119 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       return { harness, elicit, awaitCard, runtimeRequests };
     });
 
+    it.effect.each([
+      "approve",
+      "reject",
+      "request_changes",
+      "delete",
+      "keep",
+      "cancel",
+      "abort",
+      "once",
+      "always",
+    ] as const)("MCP semantic form returns exact %s", (choice) =>
+      Effect.gen(function* () {
+        const { harness, elicit, awaitCard } = yield* startElicitationTurn();
+        // A remembered permission for this server/message must not answer a later business form.
+        const permission = yield* elicit(approvalOnly);
+        const access = yield* awaitCard(1);
+        yield* harness.runtime.respondToRuntimeRequest({
+          requestId: access.id,
+          decision: "acceptForSession",
+        });
+        yield* Fiber.join(permission);
+        const deletion = choice === "delete" || choice === "keep";
+        const frequency = choice === "once" || choice === "always";
+        const field = frequency ? "frequency" : "decision";
+        const values = deletion
+          ? ["delete", "keep"]
+          : frequency
+            ? ["once", "always"]
+            : ["approve", "reject", "request_changes"];
+        const controller = yield* Effect.sync(() => new AbortController());
+        const answer = yield* elicit(
+          {
+            ...approvalOnly,
+            requestedSchema: {
+              type: "object",
+              properties: {
+                [field]: {
+                  type: "string",
+                  oneOf: values.map((value) => ({ const: value, title: `Choose ${value}` })),
+                  default: values[0],
+                },
+                ...(frequency ? {} : { feedback: { type: "string", maxLength: 2000 } }),
+              },
+              required: [field],
+            },
+          },
+          controller.signal,
+        );
+        const request = yield* Effect.raceFirst(
+          Queue.take(harness.runtimeRequestReceipts).pipe(
+            Effect.map((event) => event.runtimeRequest),
+          ),
+          Fiber.join(answer).pipe(
+            Effect.andThen(Effect.die("MCP semantic form was not presented")),
+          ),
+        );
+        assert.equal(request.kind, "user_input");
+        assert.isTrue(
+          request.responseCapability.type === "live" &&
+            request.responseCapability.supportsCancellation,
+        );
+        const card = harness.events.findLast(
+          (event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "user_input_request",
+        );
+        assert.exists(card);
+        if (card?.type === "turn_item.updated" && card.turnItem.type === "user_input_request") {
+          assert.deepEqual(
+            card.turnItem.questions[0]?.options.map((option) => [option.value, option.label]),
+            values.map((value) => [value, `Choose ${value}`]),
+          );
+          assert.isUndefined(card.turnItem.questions[0]?.initialAnswer);
+        }
+        for (const answers of [
+          {},
+          { decision: "unknown" },
+          { decision: ["reject"] },
+          { decision: "reject", feedback: "x".repeat(2001) },
+        ]) {
+          yield* Effect.flip(
+            harness.runtime.respondToRuntimeRequest({ requestId: request.id, answers }),
+          );
+        }
+        yield* Effect.flip(
+          harness.runtime.respondToRuntimeRequest({ requestId: request.id, decision: "decline" }),
+        );
+        assert.isUndefined(answer.pollUnsafe());
+        const answers = {
+          [field]: choice,
+          ...(choice === "request_changes" ? { feedback: "Exact synthetic feedback" } : {}),
+        };
+        if (choice === "abort") yield* Effect.sync(() => controller.abort());
+        else
+          yield* harness.runtime.respondToRuntimeRequest({
+            requestId: request.id,
+            ...(choice === "cancel" ? { decision: "cancel" as const } : { answers }),
+          });
+        assert.deepEqual(
+          yield* Fiber.join(answer),
+          choice === "cancel" || choice === "abort"
+            ? { action: "cancel" }
+            : { action: "accept", content: answers },
+        );
+        yield* Effect.flip(
+          harness.runtime.respondToRuntimeRequest({ requestId: request.id, answers }),
+        );
+        if (choice === "abort") {
+          const cancelled = yield* Queue.take(harness.runtimeRequestReceipts);
+          assert.equal(cancelled.runtimeRequest.status, "cancelled");
+        }
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
     it.effect("shows an approval-only form and accepts only after Approve", () =>
       Effect.gen(function* () {
         const { harness, elicit, awaitCard } = yield* startElicitationTurn();
@@ -8882,7 +8995,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
     );
 
-    it.effect("cancels URL and value forms without a card", () =>
+    it.effect("cancels URL and unsupported forms without a card", () =>
       Effect.gen(function* () {
         const { elicit, runtimeRequests } = yield* startElicitationTurn();
         for (const request of [
@@ -8891,7 +9004,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ...approvalOnly,
             requestedSchema: {
               type: "object",
-              properties: { reason: { type: "string" } },
+              properties: { reason: { type: "string", pattern: "^unsupported$" } },
               required: ["reason"],
             },
           },

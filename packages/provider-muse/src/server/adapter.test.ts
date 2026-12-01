@@ -38,6 +38,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
 import type { MuseItem, MuseSubscriptionUsage } from "./protocol.ts";
 import type { MuseSdkHost, MuseSdkHostOptions } from "./sdk.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -397,30 +398,73 @@ describe("MuseAdapterV2", () => {
         endpoint: "http://127.0.0.1:43210/mcp",
         authorizationHeader: "Bearer thread-scoped-test-token",
         browserToolsAvailable: true,
-      };
-      for (const nativeId of [undefined, "saved-native-session"]) {
-        yield* sessions.set(config);
-        const fake = yield* makeFakeMuse();
-        fake.host.initializeResult.grantedCapabilities.push("sessionMcp");
-        const harness = yield* makeHarness(fake, INSTANCE_ID, nativeId);
-        const call = yield* fake.takeCall(nativeId ? "session/resume" : "session/start");
-        assert.deepStrictEqual(call.params.config, {
-          mcpServers: {
-            "t3-code": {
-              transport: "streamableHttp",
-              mode: "optional",
-              url: "http://127.0.0.1:43210/mcp",
-              headers: { Authorization: "Bearer thread-scoped-test-token" },
-            },
+      } satisfies McpProviderSessionConfig;
+      const externalServers = [
+        {
+          name: "HQ_test_Preview",
+          transport: {
+            type: "http",
+            url: "https://mcp.example.test/preview",
+            headers: [{ name: "X-Test", value: "!literal-${UNCHANGED}", sensitive: true }],
           },
-        });
-        yield* sessions.clear(THREAD_ID);
-        yield* harness.runtime.startTurn({
-          ...(yield* turnInput(harness.providerThread, 1, harness.policy)),
-          agentFeedback: "auto",
-        });
-        const turn = yield* fake.takeCall("turn/start");
-        assert.match(JSON.stringify(turn.params.input), /t3_feedback/);
+        },
+        {
+          name: "Local_Tools",
+          transport: {
+            type: "stdio",
+            command: "synthetic-mcp",
+            args: ["--label", "synthetic verification"],
+            env: [{ name: "TEST_VALUE", value: "!literal-${UNCHANGED}", sensitive: false }],
+          },
+        },
+      ] satisfies NonNullable<McpProviderSessionConfig["tools"]>["servers"];
+      for (const [index, nativeId] of [undefined, "saved-native-session"].entries()) {
+        for (const servers of [externalServers, []]) {
+          const authorizationHeader = `Bearer synthetic-reopened-${index}-${servers.length}`;
+          yield* sessions.set({
+            ...config,
+            authorizationHeader,
+            tools: { servers, disabledSkills: [], fingerprint: `synthetic-${servers.length}` },
+          });
+          const fake = yield* makeFakeMuse();
+          fake.host.initializeResult.grantedCapabilities.push("sessionMcp");
+          const harness = yield* makeHarness(fake, INSTANCE_ID, nativeId);
+          const call = yield* fake.takeCall(nativeId ? "session/resume" : "session/start");
+          assert.deepStrictEqual(call.params.config, {
+            mcpServers: {
+              "t3-code": {
+                transport: "streamableHttp",
+                mode: "optional",
+                url: "http://127.0.0.1:43210/mcp",
+                headers: { Authorization: authorizationHeader },
+              },
+              ...(servers.length
+                ? {
+                    HQ_test_Preview: {
+                      transport: "streamableHttp",
+                      mode: "optional",
+                      url: "https://mcp.example.test/preview",
+                      headers: { "X-Test": "!literal-${UNCHANGED}" },
+                    },
+                    Local_Tools: {
+                      transport: "stdio",
+                      mode: "optional",
+                      command: "synthetic-mcp",
+                      args: ["--label", "synthetic verification"],
+                      env: { TEST_VALUE: "!literal-${UNCHANGED}" },
+                    },
+                  }
+                : {}),
+            },
+          });
+          yield* sessions.clear(THREAD_ID);
+          yield* harness.runtime.startTurn({
+            ...(yield* turnInput(harness.providerThread, 1, harness.policy)),
+            agentFeedback: "auto",
+          });
+          const turn = yield* fake.takeCall("turn/start");
+          assert.match(JSON.stringify(turn.params.input), /t3_feedback/);
+        }
       }
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );

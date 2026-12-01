@@ -5,6 +5,8 @@ import * as Schema from "effect/Schema";
 import {
   EnvironmentId,
   NodeId,
+  ProviderSessionId,
+  RuntimeRequestId,
   RunAttemptId,
   RunId,
   ScheduledTaskId,
@@ -20,6 +22,7 @@ import {
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson,
   OrchestrationV2RpcSchemas,
+  OrchestrationV2RuntimeRequest,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadShellJson,
   OrchestrationV2SubagentJson,
@@ -48,6 +51,36 @@ const decodeOrchestrationV2ProviderCapabilities = Schema.decodeUnknownSync(
 );
 
 describe("orchestration V2 contracts", () => {
+  it("round trips optional live cancellation capability without changing legacy requests", () => {
+    const base = {
+      id: RuntimeRequestId.make("synthetic-form"),
+      nodeId: NodeId.make("synthetic-form-node"),
+      providerTurnId: null,
+      nativeRequestRef: null,
+      kind: "user_input" as const,
+      status: "pending" as const,
+      responseCapability: {
+        type: "live" as const,
+        providerSessionId: ProviderSessionId.make("synthetic-form-session"),
+      },
+      createdAt: now,
+      resolvedAt: null,
+    };
+    const decode = Schema.decodeUnknownSync(OrchestrationV2RuntimeRequest);
+    expect(decode(base)).toEqual(base);
+    const cancellable = {
+      ...base,
+      responseCapability: { ...base.responseCapability, supportsCancellation: true },
+    };
+    expect(decode(cancellable)).toEqual(cancellable);
+    expect(() =>
+      decode({
+        ...base,
+        responseCapability: { ...base.responseCapability, supportsCancellation: "yes" },
+      }),
+    ).toThrow();
+  });
+
   it("preserves trailing spaces in file search result paths on the wire", () => {
     const codec = Schema.toCodecJson(OrchestrationV2FileSearchResult);
     const result = { fileName: "docs/Release notes.md ", line: 3 };

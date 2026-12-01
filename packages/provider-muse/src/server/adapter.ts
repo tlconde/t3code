@@ -1,6 +1,7 @@
 import { MspError, type ProcessExit, type SendUserTurnOptions } from "@muse-code/sdk";
 import {
   MUSE_DEFAULT_MODEL,
+  mcpServerVariableRecord,
   ProviderDriverKind,
   type ModelSelection,
   type OrchestrationV2AppThread,
@@ -1957,6 +1958,25 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           const config = mcpSession
             ? {
                 mcpServers: {
+                  ...Object.fromEntries(
+                    (mcpSession.tools?.servers ?? []).map(({ name, transport }) => [
+                      name,
+                      transport.type === "stdio"
+                        ? {
+                            transport: "stdio",
+                            mode: "optional",
+                            command: transport.command,
+                            args: [...transport.args],
+                            env: mcpServerVariableRecord(transport.env),
+                          }
+                        : {
+                            transport: "streamableHttp",
+                            mode: "optional",
+                            url: transport.url,
+                            headers: mcpServerVariableRecord(transport.headers),
+                          },
+                    ]),
+                  ),
                   // Muse's required default fails runs if T3 tools are unreachable; make them optional.
                   "t3-code": {
                     transport: "streamableHttp",

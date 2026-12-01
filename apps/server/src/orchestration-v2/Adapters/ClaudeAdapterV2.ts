@@ -38,7 +38,12 @@ import {
   type ClaudeLedgerUsage,
   type ClaudeModelLedger,
 } from "../../provider/ClaudeTurnTokenUsage.ts";
-import { toMcpElicitationResponse } from "../../provider/CodexMcpElicitation.ts";
+import {
+  describeMcpElicitationForm,
+  mcpElicitationFormResponse,
+  type McpSemanticForm,
+  toMcpElicitationResponse,
+} from "../../provider/CodexMcpElicitation.ts";
 import {
   type CanUseTool,
   type ElicitationRequest,
@@ -6024,6 +6029,11 @@ type ClaudeApprovalResponse = {
 
 type PendingClaudeRuntimeRequest =
   | {
+      readonly type: "mcp_form";
+      readonly form: McpSemanticForm;
+      readonly response: Deferred.Deferred<ElicitationResult, never>;
+    }
+  | {
       readonly type: "approval";
       readonly requestKind: ProviderRequestKind;
       readonly decision: Deferred.Deferred<ClaudeApprovalResponse, never>;
@@ -9961,6 +9971,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly presentation?: ReturnType<typeof claudeApprovalPresentation>;
 
           readonly questions?: ReadonlyArray<OrchestrationV2UserInputQuestion>;
+          readonly supportsCancellation?: true;
         }) {
           const createdAt = yield* DateTime.now;
           const requestId = yield* idAllocator.allocate.runtimeRequest({
@@ -10021,6 +10032,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             responseCapability: {
               type: "live",
               providerSessionId,
+              ...(input.supportsCancellation ? { supportsCancellation: true } : {}),
               ...(input.questions === undefined && input.requestKind !== "mcp-elicitation"
                 ? { supportsFeedback: true }
                 : {}),
@@ -13874,9 +13886,71 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         ) {
           if (callbackOptions.signal.aborted)
             return { action: "cancel" } satisfies ElicitationResult;
-          const acceptance = claudeMcpElicitationAcceptance(request);
+          const describedForm = describeMcpElicitationForm({
+            ...request,
+            mode: request.mode ?? "form",
+          });
           const context = yield* Ref.get(activeTurn);
-          if (acceptance === undefined || context === null) {
+          if (describedForm.kind === "unsupported" || context === null) {
+            yield* Effect.logWarning(
+              "Cancelled an unsupported MCP elicitation or one without an active turn.",
+            );
+            return { action: "cancel" } satisfies ElicitationResult;
+          }
+          if (describedForm.kind === "form") {
+            if (context.heldRootFrames.length > 0) yield* releaseHeldRootFrames(context);
+            const nativeRequestId = `mcp-elicitation:${callbackOptions.requestId}`;
+            const artifacts = yield* buildApprovalRequestArtifacts({
+              context,
+              nativeItemId: nativeRequestId,
+              nativeRequestId,
+              requestKind: "user_input",
+              questions: describedForm.questions,
+              supportsCancellation: true,
+            });
+            const response = yield* Deferred.make<ElicitationResult>();
+            yield* Ref.update(pendingRuntimeRequests, (current) =>
+              new Map(current).set(String(artifacts.request.id), {
+                type: "mcp_form",
+                form: describedForm,
+                response,
+              }),
+            );
+            yield* emitProviderEvent({
+              type: "node.updated",
+              driver: CLAUDE_PROVIDER,
+              node: artifacts.node,
+            });
+            yield* emitProviderEvent({
+              type: "turn_item.updated",
+              driver: CLAUDE_PROVIDER,
+              turnItem: artifacts.turnItem,
+            });
+            yield* emitProviderEvent({
+              type: "runtime_request.updated",
+              driver: CLAUDE_PROVIDER,
+              runtimeRequest: artifacts.request,
+            });
+            const cancellation = Effect.callback<ElicitationResult>((resume) => {
+              const abort = () => resume(Effect.succeed({ action: "cancel" }));
+              callbackOptions.signal.addEventListener("abort", abort, { once: true });
+              if (callbackOptions.signal.aborted) abort();
+              return Effect.sync(() => callbackOptions.signal.removeEventListener("abort", abort));
+            });
+            const resolved = yield* Effect.raceFirst(Deferred.await(response), cancellation).pipe(
+              Effect.ensuring(
+                Ref.update(pendingRuntimeRequests, (current) => {
+                  const updated = new Map(current);
+                  updated.delete(String(artifacts.request.id));
+                  return updated;
+                }),
+              ),
+            );
+            if (callbackOptions.signal.aborted) yield* cancelWithdrawnRequest(artifacts);
+            return resolved;
+          }
+          const acceptance = claudeMcpElicitationAcceptance(request);
+          if (acceptance === undefined) {
             yield* Effect.logWarning(
               "Cancelled an MCP elicitation the approval card cannot answer.",
               {
@@ -16194,6 +16268,29 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     detail: `No pending Claude runtime request ${requestInput.requestId}.`,
                   }),
                 });
+              }
+              if (pending.type === "mcp_form") {
+                const response =
+                  requestInput.decision === "cancel" && requestInput.answers === undefined
+                    ? { action: "cancel" as const }
+                    : requestInput.decision === undefined && requestInput.answers !== undefined
+                      ? mcpElicitationFormResponse(pending.form, requestInput.answers)
+                      : undefined;
+                if (
+                  response === undefined ||
+                  !(yield* Deferred.succeed(pending.response, response))
+                ) {
+                  return yield* new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
+                    driver: CLAUDE_PROVIDER,
+                    requestId: requestInput.requestId,
+                    cause: new ProviderAdapter.ProviderAdapterProtocolError({
+                      driver: CLAUDE_PROVIDER,
+                      detail:
+                        "The MCP form requires valid answers or explicit cancellation and must still be pending.",
+                    }),
+                  });
+                }
+                return;
               }
               if (pending.type === "user_input") {
                 yield* Deferred.succeed(pending.answers, requestInput.answers ?? {});

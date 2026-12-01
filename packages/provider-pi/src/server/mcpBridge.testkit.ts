@@ -63,6 +63,12 @@ export async function loadMcpBridge(
     readonly allowsTool?: (name: string) => boolean;
     readonly runtimeMode?: string;
     readonly inputSchema?: Record<string, unknown>;
+    readonly externalServers?: string;
+    readonly existingServers?: ReadonlyArray<{
+      readonly name: string;
+      readonly config: Record<string, unknown>;
+      readonly extensionPath: string;
+    }>;
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
@@ -76,6 +82,9 @@ export async function loadMcpBridge(
     readonly signal: AbortSignal | undefined;
   }> = [];
   const servers: Array<{ readonly name: string; readonly config: Record<string, unknown> }> = [];
+  const registeredServers = new Map(
+    (options.existingServers ?? []).map((server) => [server.name, server]),
+  );
   const catalog = [
     {
       name: "orchestrator_capabilities",
@@ -107,6 +116,7 @@ export async function loadMcpBridge(
         T3_MCP_BEARER_TOKEN: "fixture-token",
         T3_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
         T3_PI_RUNTIME_MODE: options.runtimeMode,
+        T3_PI_MCP_SERVERS: options.externalServers,
       },
     },
     AbortSignal,
@@ -171,9 +181,30 @@ export async function loadMcpBridge(
       ],
       ...(options.modern
         ? {
-            registerMcpServer: (name: string, config: Record<string, unknown>) =>
-              servers.push({ name, config }),
-            unregisterMcpServer: () => servers.splice(0),
+            registerMcpServer: (name: string, config: Record<string, unknown>) => {
+              const namespace = name.replace(/-/g, "_");
+              const clash = [...registeredServers.values()].find(
+                (server) =>
+                  server.name.replace(/-/g, "_") === namespace &&
+                  (server.name !== name || server.extensionPath !== bridgeSourcePath),
+              );
+              if (clash) throw new Error("MCP server already owned by another extension");
+              registeredServers.set(name, {
+                name,
+                config: structuredClone(config),
+                extensionPath: bridgeSourcePath,
+              });
+              const index = servers.findIndex((server) => server.name === name);
+              if (index === -1) servers.push({ name, config });
+              else servers[index] = { name, config };
+            },
+            unregisterMcpServer: (name: string) => {
+              if (registeredServers.get(name)?.extensionPath !== bridgeSourcePath) return;
+              registeredServers.delete(name);
+              const index = servers.findIndex((server) => server.name === name);
+              if (index !== -1) servers.splice(index, 1);
+            },
+            getMcpServers: () => [...registeredServers.values()],
           }
         : {}),
     },

@@ -8,8 +8,11 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as PlatformError from "effect/PlatformError";
+import * as Path from "effect/Path";
 
 import * as ServerConfig from "../config.ts";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
+import { mcpServerSecretNames } from "../mcpServerSecrets.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 
 const layerServerConfig = () =>
@@ -42,6 +45,34 @@ const layerPermissionDeniedSecretStore = () =>
   ServerSecretStore.layer.pipe(
     Layer.provide(layerServerConfig()),
     Layer.provideMerge(layerPermissionDeniedFileSystem),
+  );
+
+const layerMcpCanonicalReadFailureSecretStore = () =>
+  ServerSecretStore.layer.pipe(
+    Layer.provide(layerServerConfig()),
+    Layer.provideMerge(
+      Layer.effect(
+        FileSystem.FileSystem,
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          return {
+            ...fileSystem,
+            readFile: (path) =>
+              /[\\/]mcp-v2[\\/]/.test(String(path))
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "readFile",
+                      pathOrDescriptor: path,
+                      description: "Synthetic canonical read failure.",
+                    }),
+                  )
+                : fileSystem.readFile(path),
+          } satisfies FileSystem.FileSystem;
+        }),
+      ),
+    ),
   );
 
 const layerRenameFailureFileSystem = Layer.effect(
@@ -163,6 +194,115 @@ const layerConcurrentEmptyRepairSecretStore = (firstReturned: Deferred.Deferred<
   );
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerSecretStore.layer", (it) => {
+  const mcpNames = () => {
+    const [firstName, secondName] = mcpServerSecretNames({
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpServers: Object.fromEntries(
+        ["AAG", "AAa"].map((name) => [
+          name,
+          {
+            enabled: true,
+            transport: {
+              type: "http" as const,
+              url: "https://mcp.example.test/synthetic",
+              headers: [{ name: "Authorization", value: "", sensitive: true, valueRedacted: true }],
+            },
+          },
+        ]),
+      ),
+    });
+    if (firstName === undefined || secondName === undefined)
+      throw new Error("Two fixture names required.");
+    return [firstName, secondName] as const;
+  };
+
+  it.effect("keeps colliding MCP aliases separate through writes, updates and removal", () =>
+    Effect.gen(function* () {
+      const store = yield* ServerSecretStore.ServerSecretStore;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const [firstName, secondName] = mcpNames();
+      assert.notEqual(firstName, secondName);
+      assert.equal(firstName.toLowerCase(), secondName.toLowerCase());
+      const first = Uint8Array.from([1, 2, 3]);
+      const second = Uint8Array.from([4, 5, 6]);
+      yield* store.set(firstName, first);
+      yield* store.set(secondName, second);
+      assert.deepEqual(Option.getOrThrow(yield* store.get(firstName)), first);
+      assert.deepEqual(Option.getOrThrow(yield* store.get(secondName)), second);
+      assert.isDefined(store.directory);
+      const directory = String(store.directory);
+      const filenames = yield* Effect.forEach(yield* fs.readDirectory(directory), (entry) =>
+        fs
+          .stat(path.join(directory, entry))
+          .pipe(
+            Effect.flatMap((stat) =>
+              stat.type === "Directory"
+                ? fs
+                    .readDirectory(path.join(directory, entry))
+                    .pipe(Effect.map((files) => files.map((file) => `${entry}/${file}`)))
+                : Effect.succeed([entry]),
+            ),
+          ),
+      );
+      assert.equal(new Set(filenames.flat().map((name) => name.toLowerCase())).size, 2);
+      yield* store.set(firstName, Uint8Array.from([7, 8, 9]));
+      assert.deepEqual(Option.getOrThrow(yield* store.get(secondName)), second);
+      yield* store.remove(firstName);
+      assert.isTrue(Option.isNone(yield* store.get(firstName)));
+      assert.deepEqual(Option.getOrThrow(yield* store.get(secondName)), second);
+    }).pipe(Effect.provide(layerServerSecretStore())),
+  );
+
+  it.effect("preserves exact legacy MCP secrets without sharing or resurrecting them", () =>
+    Effect.gen(function* () {
+      const store = yield* ServerSecretStore.ServerSecretStore;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const [firstName, secondName] = mcpNames();
+      assert.isDefined(store.directory);
+      const legacyPath = path.join(String(store.directory), `${firstName}.bin`);
+      const legacy = Uint8Array.from([1, 2, 3]);
+      yield* fs.writeFile(legacyPath, legacy);
+      assert.deepEqual(Option.getOrThrow(yield* store.get(firstName)), legacy);
+      assert.deepEqual(yield* store.getOrCreateRandom(firstName, 32), legacy);
+      assert.isTrue(
+        ServerSecretStore.isSecretAlreadyExistsError(
+          yield* store.create(firstName, Uint8Array.from([9])).pipe(Effect.flip),
+        ),
+      );
+      assert.isTrue(Option.isNone(yield* store.get(secondName)));
+      yield* store.set(secondName, Uint8Array.from([4, 5, 6]));
+      yield* store.remove(secondName);
+      assert.isTrue(Option.isNone(yield* store.get(secondName)));
+      assert.deepEqual(Option.getOrThrow(yield* store.get(firstName)), legacy);
+      assert.isTrue(yield* fs.exists(legacyPath));
+      yield* store.set(firstName, Uint8Array.from([7, 8, 9]));
+      assert.deepEqual(Option.getOrThrow(yield* store.get(firstName)), Uint8Array.from([7, 8, 9]));
+      yield* store.remove(firstName);
+      assert.isTrue(Option.isNone(yield* store.get(firstName)));
+      assert.isFalse(yield* fs.exists(legacyPath));
+    }).pipe(Effect.provide(layerServerSecretStore())),
+  );
+
+  it.effect("does not fall back to a stale legacy MCP secret after a canonical read error", () =>
+    Effect.gen(function* () {
+      const store = yield* ServerSecretStore.ServerSecretStore;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const [name] = mcpNames();
+      assert.isDefined(store.directory);
+      const legacyPath = path.join(String(store.directory), `${name}.bin`);
+      yield* fs.writeFile(legacyPath, Uint8Array.from([1]));
+      yield* store.set(name, Uint8Array.from([2]));
+      assert.deepEqual(yield* fs.readFile(legacyPath), Uint8Array.from([1]));
+      assert.instanceOf(
+        yield* store.get(name).pipe(Effect.flip),
+        ServerSecretStore.SecretStoreReadError,
+      );
+    }).pipe(Effect.provide(layerMcpCanonicalReadFailureSecretStore())),
+  );
+
   it.effect("reuses an existing secret instead of regenerating it", () =>
     Effect.gen(function* () {
       const secretStore = yield* ServerSecretStore.ServerSecretStore;

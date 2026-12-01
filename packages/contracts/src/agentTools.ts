@@ -18,11 +18,11 @@ import { ProviderInstanceId } from "./providerInstance.ts";
  */
 
 /**
- * Lowercase letters, digits, `-` and `_`, starting with a letter: the subset
+ * ASCII letters, digits, `-` and `_`, starting with a letter: the subset
  * every provider accepts as a server key and tool prefix (Claude names tools
  * `mcp__<server>__<tool>`, OpenCode `<server>_<tool>`).
  */
-const MCP_SERVER_NAME_PATTERN = /^[a-z][a-z0-9_-]*$/;
+const MCP_SERVER_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const MCP_SERVER_NAME_MAX_CHARS = 48;
 /** T3's own server, which every session already gets. */
 const T3_MCP_SERVER_NAME = "t3-code";
@@ -36,7 +36,7 @@ export const McpServerName = TrimmedNonEmptyString.check(
   Schema.isMaxLength(MCP_SERVER_NAME_MAX_CHARS),
   Schema.isPattern(MCP_SERVER_NAME_PATTERN),
   Schema.makeFilter((name: string) =>
-    RESERVED_MCP_SERVER_NAMES.has(name) ? `"${name}" is reserved for T3 Code.` : true,
+    RESERVED_MCP_SERVER_NAMES.has(name.toLowerCase()) ? `"${name}" is reserved for T3 Code.` : true,
   ),
 );
 export type McpServerName = typeof McpServerName.Type;

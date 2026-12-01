@@ -1,3 +1,4 @@
+import { buildPendingUserInputAnswers } from "./pendingUserInput.ts";
 import { presentThreadShell } from "./models.ts";
 import { threadKey } from "./entities.ts";
 import {
@@ -388,7 +389,53 @@ describe("pending v2 questions", () => {
     ]);
   });
 
-  it("only marks asynchronous questions as dismissible", () => {
+  it("keeps semantic feedback exact through native text seeding without selecting a decision", () => {
+    const questions = [
+      {
+        id: "decision",
+        header: "Decision",
+        question: "Synthetic decision",
+        required: true,
+        allowCustomAnswer: false,
+        options: [{ value: "reject", label: "Reject", description: "Reject synthetic proposal" }],
+      },
+      {
+        id: "feedback",
+        header: "Feedback",
+        question: "Synthetic feedback",
+        required: false,
+        allowCustomAnswer: true,
+        initialAnswer: "",
+        options: [],
+        maxLength: 2000,
+      },
+    ];
+    const pending = derivePendingThreadRequests({
+      ...projection,
+      turnItems: projection.turnItems.map((item) =>
+        item.type === "user_input_request" ? { ...item, questions } : item,
+      ),
+    }).userInputs[0]!;
+    const drafts = seedUserInputDraftAnswers(pending.questions, {});
+    expect(drafts).toEqual({ feedback: { customAnswer: "" } });
+    expect(buildPendingUserInputAnswers(pending.questions, drafts)).toBeNull();
+    const feedback = "  Exact synthetic feedback\n";
+    expect(
+      buildPendingUserInputAnswers(pending.questions, {
+        ...drafts,
+        decision: { selectedOptionValues: ["reject"] },
+        feedback: { customAnswer: feedback },
+      }),
+    ).toEqual({ decision: "reject", feedback });
+    expect(
+      buildPendingUserInputAnswers(pending.questions, {
+        ...drafts,
+        decision: { selectedOptionValues: ["reject"] },
+      }),
+    ).toEqual({ decision: "reject", feedback: "" });
+  });
+
+  it("only marks asynchronous or cancellable live questions as dismissible", () => {
     const live = {
       ...projection,
       runtimeRequests: projection.runtimeRequests.map((request) => ({
@@ -403,6 +450,15 @@ describe("pending v2 questions", () => {
       ),
     };
     expect(derivePendingThreadRequests(live).userInputs[0]?.dismissible).toBe(false);
+    const cancellable = {
+      ...live,
+      runtimeRequests: live.runtimeRequests.map((request) => ({
+        ...request,
+        responseCapability: { ...request.responseCapability, supportsCancellation: true },
+      })),
+    };
+    expect(derivePendingThreadRequests(cancellable).userInputs[0]?.dismissible).toBe(true);
+    expect(derivePendingThreadRequests(cancellable).userInputs[0]?.responseMode).toBeUndefined();
   });
 });
 

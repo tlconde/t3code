@@ -29,6 +29,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
+  RuntimeRequestId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -53,6 +54,7 @@ import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -2145,15 +2147,28 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   );
 
   it.effect.each([
-    { runtimeMode: "full-access", turnIdKind: "present" },
-    { runtimeMode: "auto-accept-edits", turnIdKind: "null" },
+    { runtimeMode: "full-access", turnIdKind: "present", field: "approval", choice: "once" },
+    { runtimeMode: "full-access", turnIdKind: "null", field: "approval", choice: "always" },
+    {
+      runtimeMode: "auto-accept-edits",
+      turnIdKind: "present",
+      field: "approval",
+      choice: "always",
+    },
+    { runtimeMode: "auto-accept-edits", turnIdKind: "null", field: "approval", choice: "once" },
+    { runtimeMode: "full-access", turnIdKind: "present", field: "frequency", choice: "once" },
+    { runtimeMode: "auto-accept-edits", turnIdKind: "null", field: "frequency", choice: "always" },
   ] as const)(
-    "handles MCP access approvals in $runtimeMode with a $turnIdKind turn id",
-    ({ runtimeMode, turnIdKind }) =>
+    "MCP string choices: $field=$choice in $runtimeMode with a $turnIdKind turn id",
+    ({ runtimeMode, turnIdKind, field, choice }) =>
       Effect.gen(function* () {
         const nativeThreadId = "mcp-approval-thread";
         const nativeTurnId = "mcp-approval-turn";
         const prompt = "Read the dashboard in Chrome.";
+        const message =
+          field === "frequency"
+            ? "Synthetic schedule: once or always?"
+            : "Allow ChatGPT to use Google Chrome?";
         const pending = yield* Queue.unbounded<OrchestrationV2RuntimeRequest>();
         const harness = yield* makeCodexReplayHarness(
           makeCodexReplayTranscript({
@@ -2182,18 +2197,20 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                     turnId: turnIdKind === "null" ? null : nativeTurnId,
                     serverName: "browser",
                     mode: "form",
-                    message: "Allow ChatGPT to use Google Chrome?",
+                    message,
                     requestedSchema: {
                       type: "object",
-                      properties: { approval: { type: "string", enum: ["once", "always"] } },
-                      required: ["approval"],
+                      properties: {
+                        [field]: { type: "string", enum: ["once", "always"], default: "once" },
+                      },
+                      required: [field],
                     },
                   },
                 },
               },
               {
                 type: "expect_outbound",
-                frame: { id: 0, result: { action: "accept", content: { approval: "once" } } },
+                frame: { id: 0, result: { action: "accept", content: { [field]: choice } } },
               },
               {
                 type: "emit_inbound",
@@ -2223,38 +2240,217 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ...turnInput,
           runtimePolicy: { ...turnInput.runtimePolicy, runtimeMode },
         });
-        if (runtimeMode === "full-access") {
-          const request = yield* Effect.raceFirst(
-            harness.firstTerminal.pipe(Effect.as(undefined)),
-            Queue.take(pending),
-          );
-          assert.isUndefined(request, "Full access must not wait for an MCP approval");
-          assert.deepEqual(
-            harness.terminalEvents().map((event) => event.status),
-            ["completed"],
-          );
-          return;
-        }
         const request = yield* Effect.raceFirst(
           Queue.take(pending),
           harness.firstTerminal.pipe(Effect.andThen(Effect.die("MCP approval was not presented"))),
         );
-        assert.equal(request.kind, "mcp-elicitation");
-        const approvals = harness.events.flatMap((event) =>
+        assert.equal(request.kind, "user_input");
+        const questions = harness.events.flatMap((event) =>
           event.type === "turn_item.updated" &&
-          event.turnItem.type === "approval_request" &&
+          event.turnItem.type === "user_input_request" &&
+          event.turnItem.requestId === request.id
+            ? event.turnItem.questions
+            : [],
+        );
+        assert.equal(questions[0]?.id, field);
+        assert.include(questions[0]?.question, message);
+        assert.deepEqual(
+          questions[0]?.options.map((option) => option.value),
+          ["once", "always"],
+        );
+        assert.isUndefined(questions[0]?.initialAnswer);
+        yield* harness.runtime.respondToRuntimeRequest({
+          requestId: request.id,
+          answers: { [field]: choice },
+        });
+        yield* harness.firstTerminal;
+        assert.deepEqual(
+          harness.terminalEvents().map((event) => event.status),
+          ["completed"],
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect.each([
+    { choice: "approve", runtimeMode: "full-access", cancel: false },
+    { choice: "reject", runtimeMode: "full-access", cancel: false },
+    { choice: "request_changes", runtimeMode: "approval-required", cancel: false },
+    { choice: "delete", runtimeMode: "full-access", cancel: false },
+    { choice: "keep", runtimeMode: "approval-required", cancel: false },
+    { choice: "delete", runtimeMode: "full-access", cancel: true },
+  ] as const)(
+    "MCP semantic form submits $choice in $runtimeMode (cancel=$cancel)",
+    ({ choice, runtimeMode, cancel }) =>
+      Effect.gen(function* () {
+        const nativeThreadId = "synthetic-form-thread";
+        const nativeTurnId = "synthetic-form-turn";
+        const prompt = "Exercise a labelled synthetic form.";
+        const deletion = choice === "delete" || choice === "keep";
+        const values = deletion ? ["delete", "keep"] : ["approve", "reject", "request_changes"];
+        const answers = {
+          decision: choice,
+          ...(choice === "request_changes" ? { feedback: "Synthetic requested change" } : {}),
+        };
+        const pending = yield* Queue.unbounded<OrchestrationV2RuntimeRequest>();
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "synthetic-semantic-form",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId,
+                prompt,
+                ...(runtimeMode === "full-access"
+                  ? {}
+                  : {
+                      turnPolicy: {
+                        approvalPolicy: "untrusted",
+                        sandboxPolicy: { type: "readOnly" },
+                      },
+                    }),
+              }),
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 0,
+                  method: "mcpServer/elicitation/request",
+                  params: {
+                    threadId: nativeThreadId,
+                    turnId: nativeTurnId,
+                    serverName: "synthetic",
+                    mode: "form",
+                    message: "Synthetic decision — choose explicitly.",
+                    requestedSchema: {
+                      type: "object",
+                      properties: {
+                        decision: {
+                          type: "string",
+                          oneOf: values.map((value) => ({
+                            const: value,
+                            title: `Choose ${value}`,
+                          })),
+                          default: values[0],
+                        },
+                        feedback: { type: "string", maxLength: 2000 },
+                      },
+                      required: ["decision"],
+                    },
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: {
+                  id: 0,
+                  result: cancel ? { action: "cancel" } : { action: "accept", content: answers },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                  },
+                },
+              },
+            ],
+          }),
+          (event) =>
+            event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"
+              ? Queue.offer(pending, event.runtimeRequest)
+              : Effect.void,
+        );
+        const turnInput = makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("synthetic-form-attempt"),
+          text: prompt,
+        });
+        yield* harness.runtime.startTurn({
+          ...turnInput,
+          runtimePolicy: { ...turnInput.runtimePolicy, runtimeMode },
+        });
+        const request = yield* Effect.raceFirst(
+          Queue.take(pending),
+          harness.firstTerminal.pipe(
+            Effect.andThen(Effect.die("MCP semantic form was not presented")),
+          ),
+        );
+        assert.equal(request.kind, "user_input");
+        assert.equal(request.responseCapability.type, "live");
+        assert.isTrue(
+          request.responseCapability.type === "live" &&
+            request.responseCapability.supportsCancellation,
+        );
+        const item = harness.events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "user_input_request" &&
           event.turnItem.requestId === request.id
             ? [event.turnItem]
             : [],
-        );
+        )[0];
+        assert.exists(item);
         assert.deepEqual(
-          approvals.map((approval) => [approval.threadId, approval.appName, approval.prompt]),
-          [[harness.threadId, "Google Chrome", "Allow ChatGPT to use Google Chrome?"]],
+          item?.questions[0]?.options.map((option) => [option.value, option.label]),
+          values.map((value) => [value, `Choose ${value}`]),
+        );
+        assert.isUndefined(item?.questions[0]?.initialAnswer);
+        assert.isFalse(item?.questions[1]?.required);
+        for (const invalid of [
+          {},
+          { decision: "unseen" },
+          { decision: [choice] },
+          { decision: choice, unexpected: "value" },
+        ]) {
+          assert.isTrue(
+            Result.isFailure(
+              yield* harness.runtime
+                .respondToRuntimeRequest({ requestId: request.id, answers: invalid })
+                .pipe(Effect.result),
+            ),
+          );
+        }
+        assert.isTrue(
+          Result.isFailure(
+            yield* harness.runtime
+              .respondToRuntimeRequest({ requestId: request.id, decision: "decline" })
+              .pipe(Effect.result),
+          ),
+        );
+        assert.isTrue(
+          Result.isFailure(
+            yield* harness.runtime
+              .respondToRuntimeRequest({
+                requestId: RuntimeRequestId.make("wrong-synthetic-request"),
+                answers,
+              })
+              .pipe(Effect.result),
+          ),
         );
         yield* harness.runtime.respondToRuntimeRequest({
           requestId: request.id,
-          decision: "accept",
+          ...(cancel ? { decision: "cancel" as const } : { answers }),
         });
+        assert.isTrue(
+          Result.isFailure(
+            yield* harness.runtime
+              .respondToRuntimeRequest({ requestId: request.id, answers })
+              .pipe(Effect.result),
+          ),
+        );
         yield* harness.firstTerminal;
         assert.deepEqual(
           harness.terminalEvents().map((event) => event.status),
@@ -3426,10 +3622,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         tools: {
           servers: [
             {
-              name: "linear",
+              name: "Synthetic_HQ",
               transport: {
                 type: "http",
-                url: "https://mcp.linear.app/mcp",
+                url: "https://mcp.example.test/synthetic",
                 headers: [{ name: "Authorization", value: "Bearer lin", sensitive: true }],
               },
             },
@@ -3477,10 +3673,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       );
       const config = requests[0]?.config ?? {};
       // One key per server, so launch-argument servers survive like with t3-code.
-      assert.deepEqual(config["mcp_servers.linear"], {
-        url: "https://mcp.linear.app/mcp",
+      assert.deepEqual(config["mcp_servers.Synthetic_HQ"], {
+        url: "https://mcp.example.test/synthetic",
         http_headers: { Authorization: "Bearer lin" },
       });
+      assert.isUndefined(config["mcp_servers.synthetic_hq"]);
       assert.isUndefined(config.mcp_servers);
       assert.deepEqual(config.skills, { config: [{ name: "grill-me", enabled: false }] });
     }).pipe(
@@ -4487,6 +4684,91 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  it.effect(
+    "MCP sign-in correlation reserves an in-flight tuple and releases an interrupted start",
+    () =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const blocked = yield* Deferred.make<void>();
+        let statusReads = 0;
+        const nativeThreadId = "oauth-interrupted-thread";
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "oauth-interrupted-start",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId: "unused",
+                prompt: "work",
+              }).slice(0, 5),
+              {
+                type: "expect_outbound",
+                frame: {
+                  id: 3,
+                  method: "mcpServerStatus/list",
+                  params: {
+                    serverName: "HQ_Test",
+                    threadId: nativeThreadId,
+                    detail: "toolsAndAuthOnly",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 3,
+                  result: {
+                    data: [
+                      {
+                        name: "HQ_Test",
+                        runtimeStatus: "connected",
+                        authStatus: "oAuth",
+                        tools: {},
+                        resources: [],
+                        resourceTemplates: [],
+                      },
+                    ],
+                  },
+                },
+              },
+            ],
+          }),
+          undefined,
+          (method) => {
+            if (method !== "mcpServerStatus/list") return Effect.void;
+            statusReads++;
+            return statusReads === 1
+              ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(blocked)))
+              : Effect.void;
+          },
+        );
+        const signIn = harness.runtime.mcpSignIn;
+        assert.isDefined(signIn);
+        const input = { providerThread: harness.providerThread, server: "HQ_Test" };
+        const starting = yield* signIn
+          .start(input)
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(entered);
+        const overlap = yield* signIn.start(input).pipe(Effect.result);
+        assert.strictEqual(overlap._tag, "Failure");
+        if (overlap._tag === "Failure")
+          assert.strictEqual(overlap.failure._tag, "ProviderMcpSignInError");
+        assert.strictEqual(statusReads, 1);
+        yield* Fiber.interrupt(starting);
+        assert.deepEqual(yield* signIn.start(input), { authorizationUrl: null });
+        assert.strictEqual(statusReads, 2);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect("signs a Codex MCP server in only while it isn't connected in the thread", () =>
     Effect.gen(function* () {
       const nativeThreadId = "mcp-sign-in-thread";
@@ -4525,6 +4807,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ];
       const authorizationUrl =
         "https://linear.example/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A50123%2Fcallback%2Fabc&state=s1";
+      const handled = yield* Deferred.make<void>();
+      let observed = 0;
       const harness = yield* makeCodexReplayHarness(
         makeCodexReplayTranscript({
           scenario: "codex-mcp-sign-in",
@@ -4559,18 +4843,64 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 params: { name: "linear", threadId: nativeThreadId, success: true },
               },
             },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "mcpServer/oauthLogin/completed",
+                params: { name: "synthetic-fence", threadId: nativeThreadId, success: false },
+              },
+            },
           ],
         }),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        (method) =>
+          method === "mcpServer/oauthLogin/completed"
+            ? Effect.sync(() => ++observed).pipe(
+                Effect.flatMap((count) =>
+                  count === 2
+                    ? Deferred.succeed(handled, undefined).pipe(Effect.asVoid)
+                    : Effect.void,
+                ),
+              )
+            : Effect.void,
       );
       const mcpSignIn = harness.runtime.mcpSignIn;
       assert.isDefined(mcpSignIn);
       const input = { providerThread: harness.providerThread, server: "linear" };
       assert.deepEqual(yield* mcpSignIn.start(input), { authorizationUrl: null });
       assert.deepEqual(yield* mcpSignIn.start(input), { authorizationUrl });
+      yield* Deferred.await(handled);
+      for (const callbackUrl of [
+        "127.0.0.1:50123/callback/abc?code=c1&state=wrong",
+        "127.0.0.1:50123/callback/wrong?code=c1&state=s1",
+        "foreign.example.test:50123/callback/abc?code=c1&state=s1",
+        "127.0.0.1:50123/callback/abc?code=c1&state=s1&state=s1",
+        "127.0.0.1:50123/callback/abc?code=c1&state=s1#fragment",
+        "127.0.0.1:50123/callback/abc?state=s1",
+      ]) {
+        const invalid = yield* mcpSignIn.complete({ ...input, callbackUrl }).pipe(Effect.result);
+        assert.strictEqual(invalid._tag, "Failure");
+      }
+      const overlap = yield* mcpSignIn.start(input).pipe(Effect.result);
+      assert.strictEqual(overlap._tag, "Failure");
+      if (overlap._tag === "Failure")
+        assert.strictEqual(overlap.failure._tag, "ProviderMcpSignInError");
       yield* mcpSignIn.complete({
         ...input,
         callbackUrl: "127.0.0.1:50123/callback/abc?code=c1&state=s1",
       });
+      const duplicate = yield* mcpSignIn
+        .complete({
+          ...input,
+          callbackUrl: "127.0.0.1:50123/callback/abc?code=c1&state=s1",
+        })
+        .pipe(Effect.result);
+      assert.strictEqual(duplicate._tag, "Failure");
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -4581,6 +4911,186 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ),
       ),
     ),
+  );
+
+  it.effect.each([
+    {
+      scenario: "foreign success",
+      concurrent: false,
+      notifications: [
+        { name: "HQ_Test", threadId: "oauth-thread-B", success: true },
+        { name: "HQ_Test", threadId: "oauth-thread-A", success: false },
+      ],
+      expected: "Failure",
+    },
+    {
+      scenario: "exact case",
+      concurrent: false,
+      notifications: [
+        { name: "hq_test", threadId: "oauth-thread-A", success: true },
+        { name: "HQ_Test", threadId: "oauth-thread-A", success: false },
+      ],
+      expected: "Failure",
+    },
+    {
+      scenario: "foreign failure",
+      concurrent: false,
+      notifications: [
+        { name: "HQ_Test", threadId: "oauth-thread-B", success: false },
+        { name: "HQ_Test", threadId: "oauth-thread-A", success: true },
+      ],
+      expected: "Success",
+    },
+    {
+      scenario: "unique legacy",
+      concurrent: false,
+      notifications: [{ name: "HQ_Test", threadId: null, success: true }],
+      expected: "Success",
+    },
+    {
+      scenario: "duplicate notification",
+      concurrent: false,
+      notifications: [
+        { name: "HQ_Test", threadId: "oauth-thread-A", success: true },
+        { name: "HQ_Test", threadId: "oauth-thread-A", success: false },
+      ],
+      expected: "Success",
+    },
+    {
+      scenario: "ambiguous legacy",
+      concurrent: true,
+      notifications: [
+        { name: "HQ_Test", threadId: null, success: true },
+        { name: "HQ_Test", threadId: "oauth-thread-A", success: false },
+        { name: "HQ_Test", threadId: "oauth-thread-B", success: true },
+      ],
+      expected: "Failure",
+    },
+  ] as const)(
+    "MCP sign-in correlation: $scenario",
+    ({ scenario, concurrent, notifications, expected }) =>
+      Effect.gen(function* () {
+        const authorizationUrl = (state: string) =>
+          `https://mcp.example.test/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A50123%2Fcallback%2Fsynthetic&state=${state}`;
+        const startEntries = (
+          id: number,
+          threadId: string,
+          state: string,
+        ): Array<CodexReplay.CodexAppServerReplayEntry> => [
+          {
+            type: "expect_outbound",
+            frame: {
+              id,
+              method: "mcpServerStatus/list",
+              params: { serverName: "HQ_Test", threadId, detail: "toolsAndAuthOnly" },
+            },
+          },
+          { type: "emit_inbound", frame: { id, result: { data: [] } } },
+          {
+            type: "expect_outbound",
+            frame: {
+              id: id + 1,
+              method: "mcpServer/oauth/login",
+              params: { name: "HQ_Test", threadId },
+            },
+          },
+          {
+            type: "emit_inbound",
+            frame: { id: id + 1, result: { authorizationUrl: authorizationUrl(state) } },
+          },
+        ];
+        const handled = yield* Deferred.make<void>();
+        let observed = 0;
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: `oauth-correlation-${scenario.replaceAll(" ", "-")}`,
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId: "oauth-thread-A",
+                nativeTurnId: "unused",
+                prompt: "work",
+              }).slice(0, 5),
+              ...startEntries(3, "oauth-thread-A", "synthetic-A"),
+              ...(concurrent ? startEntries(5, "oauth-thread-B", "synthetic-B") : []),
+              ...[
+                ...notifications,
+                { name: "synthetic-fence", threadId: "oauth-thread-A", success: false },
+              ].map((params): CodexReplay.CodexAppServerReplayEntry => ({
+                type: "emit_inbound",
+                frame: { method: "mcpServer/oauthLogin/completed", params },
+              })),
+            ],
+          }),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          (method) =>
+            method === "mcpServer/oauthLogin/completed"
+              ? Effect.sync(() => ++observed).pipe(
+                  Effect.flatMap((count) =>
+                    count === notifications.length + 1
+                      ? Deferred.succeed(handled, undefined).pipe(Effect.asVoid)
+                      : Effect.void,
+                  ),
+                )
+              : Effect.void,
+        );
+        const signIn = harness.runtime.mcpSignIn;
+        assert.isDefined(signIn);
+        const input = { providerThread: harness.providerThread, server: "HQ_Test" };
+        const otherInput = {
+          ...input,
+          providerThread: {
+            ...harness.providerThread,
+            nativeThreadRef: {
+              driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+              nativeId: "oauth-thread-B",
+              strength: "strong" as const,
+            },
+          },
+        };
+        assert.deepEqual(yield* signIn.start(input), {
+          authorizationUrl: authorizationUrl("synthetic-A"),
+        });
+        if (concurrent)
+          assert.deepEqual(yield* signIn.start(otherInput), {
+            authorizationUrl: authorizationUrl("synthetic-B"),
+          });
+        yield* Deferred.await(handled);
+        if (!concurrent && expected === "Success") {
+          const foreign = yield* signIn
+            .complete({
+              ...otherInput,
+              callbackUrl: "127.0.0.1:50123/callback/synthetic?code=synthetic&state=synthetic-A",
+            })
+            .pipe(Effect.result);
+          assert.strictEqual(foreign._tag, "Failure");
+        }
+        const result = yield* signIn
+          .complete({
+            ...input,
+            callbackUrl: "127.0.0.1:50123/callback/synthetic?code=synthetic&state=synthetic-A",
+          })
+          .pipe(Effect.result);
+        assert.strictEqual(result._tag, expected);
+        if (concurrent)
+          yield* signIn.complete({
+            ...otherInput,
+            callbackUrl: "127.0.0.1:50123/callback/synthetic?code=synthetic&state=synthetic-B",
+          });
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   it.effect.each(["before", "during"] as const)(
