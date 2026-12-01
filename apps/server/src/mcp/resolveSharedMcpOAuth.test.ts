@@ -1,7 +1,5 @@
-import { expect, it } from "@effect/vitest";
-import { ProjectId, SharedMcpOAuthError, type ResolvedMcpServer } from "@t3tools/contracts";
-import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
+import { expect, it } from "vite-plus/test";
+import type { ResolvedMcpServer } from "@t3tools/contracts";
 import { agentTools } from "./resolveAgentTools.ts";
 import { resolveSharedMcpOAuth } from "./resolveSharedMcpOAuth.ts";
 
@@ -20,101 +18,82 @@ const native: ResolvedMcpServer = {
     headers: [{ name: "Authorization", value: "Bearer native", sensitive: true }],
   },
 };
+const self = { command: "/synthetic/node", entrypoint: "/synthetic/t3.mjs" };
+const credential = {
+  endpoint: "http://127.0.0.1:1234/mcp",
+  authorizationHeader: "Bearer provider-capability",
+};
 
-it.effect(
-  "withholds missing or refused shared grants while preserving native connections and skill exclusions",
-  () =>
-    Effect.gen(function* () {
-      for (const resolve of [
-        undefined,
-        () => Effect.succeedNone,
-        () => Effect.fail(new SharedMcpOAuthError({ reason: "reauth_required" })),
-      ]) {
-        const result = yield* resolveSharedMcpOAuth(
-          agentTools([managed(), native], ["private-skill"]),
-          null,
-          resolve,
-        );
-        expect(result.servers).toEqual([native]);
-        expect(result.disabledSkills).toEqual(["private-skill"]);
-      }
-    }),
-);
+it("withholds managed connections without a broker capability and preserves native connections", () => {
+  const result = resolveSharedMcpOAuth(
+    agentTools([managed(), native], ["private-skill"]),
+    undefined,
+    self,
+  );
+  expect(result.servers).toEqual([native]);
+  expect(result.disabledSkills).toEqual(["private-skill"]);
+});
 
-it.effect(
-  "binds each case-sensitive alias and project context and keeps the full resource URL",
-  () =>
-    Effect.gen(function* () {
-      const projectId = ProjectId.make("project:synthetic");
-      const calls: unknown[] = [];
-      const result = yield* resolveSharedMcpOAuth(
-        agentTools(
-          [managed("QA"), managed("qa", "https://mcp.example.test/mcp?workspace=prod")],
-          [],
-        ),
-        projectId,
-        (target, id) =>
-          Effect.sync(() => {
-            calls.push({ target, id });
-            return Option.some(`token-${id}`);
-          }),
-      );
-      expect(calls).toEqual([
-        { target: { name: "QA", projectId }, id: "connection:QA" },
-        { target: { name: "qa", projectId }, id: "connection:qa" },
-      ]);
-      expect(result.servers.map((s) => s.transport)).toEqual([
+it("keeps upstream credentials out of native provider configuration", () => {
+  const tools = agentTools(
+    [managed("QA"), managed("qa", "https://mcp.example.test/mcp?workspace=prod"), native],
+    [],
+  );
+  const before = JSON.stringify(tools);
+  const result = resolveSharedMcpOAuth(tools, credential, self);
+  expect(
+    result.servers.filter((server) => server.name !== "native").map((server) => server.transport),
+  ).toEqual(
+    ["QA", "qa"].map((name) => ({
+      type: "stdio",
+      command: self.command,
+      args: [self.entrypoint, "acp-mcp-bridge"],
+      env: [
+        { name: "ELECTRON_RUN_AS_NODE", value: "1", sensitive: false },
         {
-          type: "http",
-          url: "https://mcp.example.test/mcp?workspace=test",
-          headers: [
-            { name: "Authorization", value: "Bearer token-connection:QA", sensitive: true },
-          ],
+          name: "T3_ACP_MCP_ENDPOINT",
+          value: `http://127.0.0.1:1234/mcp/shared/connection%3A${name}`,
+          sensitive: false,
         },
         {
-          type: "http",
-          url: "https://mcp.example.test/mcp?workspace=prod",
-          headers: [
-            { name: "Authorization", value: "Bearer token-connection:qa", sensitive: true },
-          ],
+          name: "T3_ACP_MCP_AUTHORIZATION",
+          value: credential.authorizationHeader,
+          sensitive: true,
         },
-      ]);
-    }),
-);
+      ],
+    })),
+  );
+  expect(result.servers.find((server) => server.name === "native")).toEqual(native);
+  expect(JSON.stringify(result)).not.toContain("mcp.example.test");
+  expect(JSON.stringify(tools)).toBe(before);
+});
 
-it.effect("does not refresh interpolated resources or overwrite explicit authorization", () =>
-  Effect.gen(function* () {
-    let requests = 0;
-    const conflict: ResolvedMcpServer = {
-      name: "conflict",
-      transport: {
-        type: "http",
-        url: "https://mcp.example.test/mcp",
-        oauth: { connectionId: "connection:conflict" },
-        headers: [{ name: "aUtHoRiZaTiOn", value: "explicit", sensitive: true }],
-      },
-    };
-    const result = yield* resolveSharedMcpOAuth(
+it("refuses dynamic resources and explicit upstream Authorization", () => {
+  const conflict: ResolvedMcpServer = {
+    name: "conflict",
+    transport: {
+      type: "http",
+      url: "https://mcp.example.test/mcp",
+      oauth: { connectionId: "connection:conflict" },
+      headers: [{ name: "aUtHoRiZaTiOn", value: "explicit", sensitive: true }],
+    },
+  };
+  expect(
+    resolveSharedMcpOAuth(
       agentTools([managed("dynamic", "https://${HOST}/mcp"), conflict], []),
-      null,
-      () =>
-        Effect.sync(() => {
-          requests++;
-          return Option.some("must-not-be-used");
-        }),
-    );
-    expect(requests).toBe(0);
-    expect(result.servers).toEqual([]);
-  }),
-);
+      credential,
+      self,
+    ).servers,
+  ).toEqual([]);
+});
 
-it.effect("rotation changes the internal fingerprint without changing settings", () =>
-  Effect.gen(function* () {
-    const tools = agentTools([managed()], []);
-    const before = JSON.stringify(tools);
-    const first = yield* resolveSharedMcpOAuth(tools, null, () => Effect.succeedSome("old"));
-    const next = yield* resolveSharedMcpOAuth(tools, null, () => Effect.succeedSome("new"));
-    expect(first.fingerprint).not.toEqual(next.fingerprint);
-    expect(JSON.stringify(tools)).toBe(before);
-  }),
-);
+it("supports packaged invocation without a script entrypoint", () => {
+  const result = resolveSharedMcpOAuth(agentTools([managed()], []), credential, {
+    command: "/synthetic/t3",
+    entrypoint: undefined,
+  });
+  expect(result.servers[0]?.transport).toMatchObject({
+    command: "/synthetic/t3",
+    args: ["acp-mcp-bridge"],
+  });
+});

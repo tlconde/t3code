@@ -5,6 +5,7 @@ import {
   EnvironmentId,
   McpServerName,
   ProjectId,
+  ThreadId,
   SharedMcpOAuthError,
   type SharedMcpOAuthTarget,
 } from "@t3tools/contracts";
@@ -20,6 +21,12 @@ import * as Settings from "../serverSettings.ts";
 import * as Secrets from "../auth/ServerSecretStore.ts";
 import * as Protocol from "./SharedMcpOAuthProtocol.ts";
 import * as Shared from "./SharedMcpOAuth.ts";
+import { HttpClient, HttpClientResponse, HttpServerRequest } from "effect/http";
+import * as Proxy from "../mcp/SharedMcpProxy.ts";
+import * as Registry from "../mcp/McpSessionRegistry.ts";
+import * as Projection from "../orchestration-v2/ProjectionStore.ts";
+import * as Projects from "../project/ProjectService.ts";
+import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 
 const target = { name: McpServerName.make("hq") };
 const resource = "https://mcp.example.test/mcp?intent=one";
@@ -567,5 +574,155 @@ it.effect(
       assert.equal(f.counts().refreshes, 0);
       yield* f.service.disconnect(connected);
       assert.isNotNull((yield* f.service.start(target)).authorizationUrl);
+    }).pipe(Effect.provide(base)),
+);
+
+it.effect("a consent generation survives refresh but not disconnect and re-consent", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const connected = yield* f.connect();
+    const first = Option.getOrThrow(yield* f.service.resolveGrant(target, connected.connectionId));
+    assert.equal(first.accessToken, "synthetic-access");
+    assert.isTrue(yield* f.service.isCurrentGrant(target, connected.connectionId, first.grantId));
+    yield* TestClock.adjust("100 seconds");
+    const refreshed = Option.getOrThrow(
+      yield* f.service.resolveGrant(target, connected.connectionId),
+    );
+    assert.equal(refreshed.grantId, first.grantId);
+    assert.equal(refreshed.accessToken, "synthetic-rotated");
+    yield* f.service.disconnect({ ...target, connectionId: connected.connectionId });
+    assert.isFalse(yield* f.service.isCurrentGrant(target, connected.connectionId, first.grantId));
+    const reconnected = yield* f.connect();
+    assert.equal(reconnected.connectionId, connected.connectionId);
+    const next = Option.getOrThrow(yield* f.service.resolveGrant(target, reconnected.connectionId));
+    assert.notEqual(next.grantId, first.grantId);
+    assert.isFalse(yield* f.service.isCurrentGrant(target, connected.connectionId, first.grantId));
+  }).pipe(Effect.provide(base)),
+);
+
+it.effect(
+  "a retained MCP session refreshes once across concurrent requests without exporting OAuth tokens",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const connected = yield* f.connect();
+      const shell = liveThreadShell(ThreadId.make("synthetic-refresh-thread"));
+      const thread = idleThreadProjection(shell).thread;
+      const sent: Array<{ authorization: string | undefined; session: string | undefined }> = [];
+      const proxy = yield* Proxy.SharedMcpProxy.pipe(
+        Effect.provide(
+          Proxy.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(Shared.SharedMcpOAuth, f.service),
+                Layer.mock(Registry.McpSessionRegistry)({
+                  resolve: (token) =>
+                    Effect.succeed(
+                      token !== "synthetic-provider-token"
+                        ? undefined
+                        : {
+                            environmentId: EnvironmentId.make("synthetic"),
+                            requestNamespace: "synthetic-session",
+                            thread: {
+                              threadId: thread.id,
+                              providerSessionId: "synthetic-session",
+                              providerInstanceId: thread.providerInstanceId,
+                            },
+                            client: undefined,
+                            capabilities: new Set(),
+                            issuedAt: 0,
+                          },
+                    ),
+                }),
+                Layer.mock(Projection.ProjectionStoreV2)({
+                  getThread: () => Effect.succeed(thread),
+                }),
+                Layer.mock(Projects.ProjectService)({
+                  getById: () =>
+                    Effect.succeedSome({
+                      id: thread.projectId,
+                      title: "Synthetic",
+                      workspaceRoot: "/synthetic",
+                      defaultModelSelection: null,
+                      scripts: [],
+                      createdAt: "2026-01-01T00:00:00Z",
+                      updatedAt: "2026-01-01T00:00:00Z",
+                      deletedAt: null,
+                    }),
+                }),
+                Layer.succeed(
+                  HttpClient.HttpClient,
+                  HttpClient.make((request) =>
+                    Effect.sync(() => {
+                      sent.push({
+                        authorization: request.headers.authorization,
+                        session: request.headers["mcp-session-id"],
+                      });
+                      assert.equal(request.url, resource);
+                      return HttpClientResponse.fromWeb(
+                        request,
+                        new Response('{"jsonrpc":"2.0","id":1,"result":{}}', {
+                          headers: {
+                            "content-type": "application/json",
+                            "mcp-session-id": "synthetic-upstream-session",
+                          },
+                        }),
+                      );
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      const request = (session?: string) =>
+        HttpServerRequest.fromWeb(
+          new Request(
+            `http://local.example/mcp/shared/${encodeURIComponent(connected.connectionId)}`,
+            {
+              method: "POST",
+              headers: {
+                authorization: "Bearer synthetic-provider-token",
+                "content-type": "application/json",
+                ...(session === undefined ? {} : { "mcp-session-id": session }),
+              },
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: session === undefined ? "initialize" : "tools/list",
+              }),
+            },
+          ),
+        );
+      const initialized = yield* proxy.forward(request());
+      assert.equal(initialized.status, 200);
+      const session = initialized.headers["mcp-session-id"]!;
+      assert.notEqual(session, "synthetic-upstream-session");
+      const refreshRelease = yield* Deferred.make<void>();
+      f.blockRefresh(Deferred.await(refreshRelease));
+      yield* TestClock.adjust("100 seconds");
+      const calls = yield* Effect.all(
+        [proxy.forward(request(session)), proxy.forward(request(session))],
+        { concurrency: "unbounded" },
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(f.refreshEntered);
+      assert.deepEqual(f.counts(), { exchanges: 1, refreshes: 1 });
+      yield* Deferred.succeed(refreshRelease, undefined);
+      const results = yield* Fiber.join(calls);
+      assert.deepEqual(
+        results.map((response) => response.status),
+        [200, 200],
+      );
+      assert.deepEqual(sent, [
+        { authorization: "Bearer synthetic-access", session: undefined },
+        { authorization: "Bearer synthetic-rotated", session: "synthetic-upstream-session" },
+        { authorization: "Bearer synthetic-rotated", session: "synthetic-upstream-session" },
+      ]);
+      assert.deepEqual(f.counts(), { exchanges: 1, refreshes: 1 });
+      yield* f.service.disconnect(connected);
+      yield* f.connect();
+      assert.equal((yield* proxy.forward(request(session))).status, 404);
+      assert.equal(sent.length, 3);
     }).pipe(Effect.provide(base)),
 );

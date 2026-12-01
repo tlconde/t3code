@@ -213,9 +213,41 @@ function callAcpMcpTool(options: {
 export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.Effect<void> {
   const fetchImplementation = options.fetchImplementation ?? fetch;
   return Effect.gen(function* () {
+    const bridgeScope = yield* Scope.Scope;
     let sessionId: string | null = null;
     let protocolVersion: string | null = null;
     const running = new Set<Fiber.Fiber<void>>();
+    let eventStream: Fiber.Fiber<void> | undefined;
+
+    const headers = () => ({
+      accept: "application/json, text/event-stream",
+      authorization: options.authorization,
+      ...(options.toolExposure === undefined
+        ? {}
+        : { [MCP_TOOL_EXPOSURE_HEADER]: options.toolExposure }),
+      ...(sessionId === null ? {} : { "mcp-session-id": sessionId }),
+      ...(protocolVersion === null ? {} : { "mcp-protocol-version": protocolVersion }),
+    });
+
+    yield* Effect.addFinalizer(() =>
+      Effect.gen(function* () {
+        yield* Fiber.interruptAll([
+          ...running,
+          ...(eventStream === undefined ? [] : [eventStream]),
+        ]);
+        if (sessionId === null) return;
+        yield* Effect.tryPromise({
+          try: (signal) =>
+            fetchImplementation(options.endpoint, { method: "DELETE", headers: headers(), signal }),
+          catch: bridgeError,
+        }).pipe(
+          Effect.flatMap(discardResponseBody),
+          Effect.interruptible,
+          Effect.timeoutOption("5 seconds"),
+          Effect.ignore,
+        );
+      }),
+    );
 
     const writeMessage = (message: unknown): Effect.Effect<void> =>
       Effect.sync(() => {
@@ -230,6 +262,17 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
         yield* writeMessage(entry);
       }
     });
+
+    const listen = Effect.gen(function* () {
+      const response = yield* Effect.tryPromise({
+        try: (signal) =>
+          fetchImplementation(options.endpoint, { method: "GET", headers: headers(), signal }),
+        catch: bridgeError,
+      });
+      // Servers may omit the optional standalone event stream (405). Never reconnect or replay.
+      if (!response.ok) return yield* discardResponseBody(response);
+      yield* Stream.runForEach(responsePayloads(response, bridgeError), handleServerPayload);
+    }).pipe(Effect.ignoreCause);
 
     const respondWithError = (
       requestId: unknown,
@@ -252,13 +295,7 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
               method: "POST",
               headers: {
                 "content-type": "application/json",
-                accept: "application/json, text/event-stream",
-                authorization: options.authorization,
-                ...(options.toolExposure === undefined
-                  ? {}
-                  : { [MCP_TOOL_EXPOSURE_HEADER]: options.toolExposure }),
-                ...(sessionId === null ? {} : { "mcp-session-id": sessionId }),
-                ...(protocolVersion === null ? {} : { "mcp-protocol-version": protocolVersion }),
+                ...headers(),
               },
               body: line,
               signal,
@@ -276,16 +313,19 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
           return yield* discardResponseBody(response);
         }
         yield* Stream.runForEach(responsePayloads(response, bridgeError), handleServerPayload);
+        if (
+          envelope.method === "notifications/initialized" &&
+          sessionId !== null &&
+          eventStream === undefined
+        ) {
+          eventStream = yield* Effect.forkIn(listen, bridgeScope, { startImmediately: true });
+        }
       },
       (effect, _line, envelope) =>
         effect.pipe(
           Effect.catchCause((cause) => {
-            if (envelope.id === undefined) return Effect.void;
-            const error = Cause.squash(cause);
-            return respondWithError(
-              envelope.id,
-              `T3 Code MCP bridge request failed: ${error instanceof Error ? error.message : String(error)}`,
-            );
+            if (envelope.id === undefined || Cause.hasInterruptsOnly(cause)) return Effect.void;
+            return respondWithError(envelope.id, "T3 Code MCP bridge request failed.");
           }),
         ),
     );
@@ -359,8 +399,10 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
       Stream.runForEach(dispatch),
       Effect.ignoreCause,
     );
-    yield* Fiber.awaitAll(running);
-  });
+    // Let finite replies finish after EOF; a held SSE/elicitation must not retain the child forever.
+    // Interrupting an outstanding tool leaves its upstream outcome unknown, never retried.
+    yield* Fiber.awaitAll(running).pipe(Effect.timeoutOption("5 seconds"));
+  }).pipe(Effect.scoped);
 }
 
 async function readStdin(): Promise<string> {

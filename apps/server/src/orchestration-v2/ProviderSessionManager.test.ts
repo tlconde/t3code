@@ -3056,7 +3056,7 @@ it.effect(
     }),
 );
 
-it.effect("ProviderSessionManagerV2 injects shared credentials after environment expansion", () =>
+it.effect("ProviderSessionManagerV2 delegates a local bridge capability after selection", () =>
   Effect.gen(function* () {
     const calls: unknown[] = [];
     const captured = yield* runBrowserAccessScenario({
@@ -3080,24 +3080,21 @@ it.effect("ProviderSessionManagerV2 injects shared credentials after environment
           return Option.some("literal-${DO_NOT_EXPAND}");
         }),
     });
-    assert.deepEqual(calls, [
-      {
-        target: { name: "managed", projectId: "project-provider-session-manager-browser-access" },
-        id: "connection:synthetic",
-      },
-    ]);
-    assert.deepEqual(captured?.tools?.servers, [
-      {
-        name: "managed",
-        transport: {
-          type: "http",
-          url: "https://mcp.example.test/mcp?workspace=synthetic",
-          headers: [
-            { name: "Authorization", value: "Bearer literal-${DO_NOT_EXPAND}", sensitive: true },
-          ],
-        },
-      },
-    ]);
+    assert.deepEqual(calls, []);
+    const server = captured?.tools?.servers[0];
+    assert.equal(server?.name, "managed");
+    assert.equal(server?.transport.type, "stdio");
+    if (server?.transport.type !== "stdio") throw new Error("Expected managed bridge");
+    assert.include(server.transport.args, "acp-mcp-bridge");
+    assert.equal(
+      server.transport.env.find((value) => value.name === "T3_ACP_MCP_AUTHORIZATION")?.value,
+      captured?.authorizationHeader,
+    );
+    assert.include(
+      server.transport.env.find((value) => value.name === "T3_ACP_MCP_ENDPOINT")?.value ?? "",
+      "/mcp/shared/connection%3Asynthetic",
+    );
+    assert.notInclude(JSON.stringify(captured?.tools), "literal-${DO_NOT_EXPAND}");
   }),
 );
 

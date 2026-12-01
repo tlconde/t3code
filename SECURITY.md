@@ -38,6 +38,12 @@ revocation and ceilings hold, not what a full-scope session can do once issued.
 | Managed policy                                                                                   | Admin-deployed file, read at startup                                     | Ceilings and locks the server enforces for every client.                                                                                                                                                                 |
 | Preview pages, HTML renders, file previews, agent output                                         | Rendered by clients                                                      | Untrusted content. It must never run script in the app's origin or reach Electron IPC or Node.                                                                                                                           |
 
+Managed shared-MCP connections do not give provider processes upstream OAuth tokens.
+Their stdio bridges use the existing thread credential on `/mcp/shared/`, where the
+server rechecks the current selected connection and resolves its grant per request.
+Browser sessions and outside MCP clients cannot use this route. Disconnecting or
+replacing the connection refuses later requests; already-forwarded work is not rolled back.
+
 ## A real finding crosses one of these
 
 1. **No credential → session.** Any route or socket granting access without

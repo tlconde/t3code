@@ -1,25 +1,18 @@
+import type { ResolvedMcpServer } from "@t3tools/contracts";
 import type {
-  ProjectId,
-  ResolvedMcpServer,
-  SharedMcpOAuthError,
-  SharedMcpOAuthTarget,
-} from "@t3tools/contracts";
-import type { McpProviderSessionTools } from "@t3tools/provider-core/server/mcpSession";
-import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
+  McpProviderSessionConfig,
+  McpProviderSessionTools,
+} from "@t3tools/provider-core/server/mcpSession";
+import { selfInvocationArgs, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import { agentTools } from "./resolveAgentTools.ts";
+import { SHARED_MCP_PATH } from "../httpCors.ts";
 
-type ResolveCredential = (
-  target: SharedMcpOAuthTarget,
-  connectionId: string,
-) => Effect.Effect<Option.Option<string>, SharedMcpOAuthError>;
-
-/** Only already-selected servers reach this boundary; missing shared consent never falls back to native login. */
-export const resolveSharedMcpOAuth = Effect.fn("resolveSharedMcpOAuth")(function* (
+/** Managed servers receive a thread capability, never an upstream OAuth credential. */
+export function resolveSharedMcpOAuth(
   tools: McpProviderSessionTools,
-  projectId: ProjectId | null,
-  resolve: ResolveCredential | undefined,
-) {
+  session: Pick<McpProviderSessionConfig, "endpoint" | "authorizationHeader"> | undefined,
+  self: SelfInvocation,
+): McpProviderSessionTools {
   const servers: ResolvedMcpServer[] = [];
   for (const server of tools.servers) {
     const transport = server.transport;
@@ -28,27 +21,30 @@ export const resolveSharedMcpOAuth = Effect.fn("resolveSharedMcpOAuth")(function
       continue;
     }
     if (
-      resolve === undefined ||
+      session === undefined ||
       transport.url.includes("${") ||
-      transport.headers.some((header) => header.name.toLowerCase() === "authorization")
+      transport.headers.some(
+        (header) => header.name.toLowerCase() === "authorization" || header.value.includes("${"),
+      )
     )
       continue;
-    const token = yield* resolve(
-      { name: server.name, ...(projectId === null ? {} : { projectId }) },
-      transport.oauth.connectionId,
-    ).pipe(Effect.orElseSucceed(() => Option.none<string>()));
-    if (Option.isNone(token)) continue;
+    const endpoint = new URL(session.endpoint);
+    endpoint.pathname = `${SHARED_MCP_PATH}/${encodeURIComponent(transport.oauth.connectionId)}`;
+    endpoint.search = "";
+    endpoint.hash = "";
     servers.push({
       name: server.name,
       transport: {
-        type: "http",
-        url: transport.url,
-        headers: [
-          ...transport.headers,
-          { name: "Authorization", value: `Bearer ${token.value}`, sensitive: true },
+        type: "stdio",
+        command: self.command,
+        args: selfInvocationArgs(self, ["acp-mcp-bridge"]),
+        env: [
+          { name: "ELECTRON_RUN_AS_NODE", value: "1", sensitive: false },
+          { name: "T3_ACP_MCP_ENDPOINT", value: endpoint.href, sensitive: false },
+          { name: "T3_ACP_MCP_AUTHORIZATION", value: session.authorizationHeader, sensitive: true },
         ],
       },
     });
   }
   return agentTools(servers, tools.disabledSkills);
-});
+}

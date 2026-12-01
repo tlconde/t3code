@@ -70,6 +70,18 @@ export class SharedMcpOAuth extends Context.Service<
       target: SharedMcpOAuthTarget,
       connectionId: string,
     ) => Effect.Effect<Option.Option<string>, SharedMcpOAuthError>;
+    readonly resolveGrant: (
+      target: SharedMcpOAuthTarget,
+      connectionId: string,
+    ) => Effect.Effect<
+      Option.Option<{ readonly accessToken: string; readonly grantId: string }>,
+      SharedMcpOAuthError
+    >;
+    readonly isCurrentGrant: (
+      target: SharedMcpOAuthTarget,
+      connectionId: string,
+      grantId: string,
+    ) => Effect.Effect<boolean, SharedMcpOAuthError>;
   }
 >()("t3/mcpApps/SharedMcpOAuth") {}
 
@@ -354,33 +366,67 @@ const make = Effect.gen(function* () {
         }),
       ),
   );
-  const resolve = Effect.fn("SharedMcpOAuth.resolve")((target: SharedMcpOAuthTarget, id: string) =>
-    withLock(
-      id,
-      Effect.gen(function* () {
-        const { envelope } = yield* checkedRead(target, id);
-        if (
-          envelope?.state !== "connected" ||
-          envelope.tokens === undefined ||
-          envelope.binding === undefined
-        )
-          return Option.none<string>();
-        const now = yield* Clock.currentTimeMillis;
-        if (envelope.expiresAt === null || envelope.expiresAt > now + 30_000)
-          return Option.some(envelope.tokens.access_token);
-        const { tokens: _tokens, ...withoutTokens } = envelope;
-        const uncertain: Envelope = { ...withoutTokens, state: "refreshing", expiresAt: null };
-        yield* write(uncertain);
-        if (envelope.tokens.refresh_token === undefined) return Option.none<string>();
-        const tokens = yield* protocol
-          .refresh(envelope.binding, envelope.tokens.refresh_token)
-          .pipe(Effect.orElseSucceed(() => undefined));
-        if (tokens === undefined) return Option.none<string>();
-        const saved = yield* saveTokens(target, envelope, envelope.binding, tokens);
-        return Option.some(saved.tokens!.access_token);
-      }),
-    ),
+  const resolveGrant = Effect.fn("SharedMcpOAuth.resolveGrant")(
+    (target: SharedMcpOAuthTarget, id: string) =>
+      withLock(
+        id,
+        Effect.gen(function* () {
+          const { envelope } = yield* checkedRead(target, id);
+          if (
+            envelope?.state !== "connected" ||
+            envelope.tokens === undefined ||
+            envelope.binding === undefined ||
+            envelope.completedAttemptId === undefined
+          )
+            return Option.none<{ readonly accessToken: string; readonly grantId: string }>();
+          const now = yield* Clock.currentTimeMillis;
+          if (envelope.expiresAt === null || envelope.expiresAt > now + 30_000)
+            return Option.some({
+              accessToken: envelope.tokens.access_token,
+              grantId: envelope.completedAttemptId,
+            });
+          const { tokens: _tokens, ...withoutTokens } = envelope;
+          const uncertain: Envelope = { ...withoutTokens, state: "refreshing", expiresAt: null };
+          yield* write(uncertain);
+          if (envelope.tokens.refresh_token === undefined)
+            return Option.none<{ readonly accessToken: string; readonly grantId: string }>();
+          const tokens = yield* protocol
+            .refresh(envelope.binding, envelope.tokens.refresh_token)
+            .pipe(Effect.orElseSucceed(() => undefined));
+          if (tokens === undefined)
+            return Option.none<{ readonly accessToken: string; readonly grantId: string }>();
+          const saved = yield* saveTokens(target, envelope, envelope.binding, tokens);
+          return Option.some({
+            accessToken: saved.tokens!.access_token,
+            grantId: envelope.completedAttemptId,
+          });
+        }),
+      ),
   );
-  return SharedMcpOAuth.of({ status, start, complete, cancel, disconnect, resolve });
+  const resolve = Effect.fn("SharedMcpOAuth.resolve")((target: SharedMcpOAuthTarget, id: string) =>
+    resolveGrant(target, id).pipe(Effect.map(Option.map((grant) => grant.accessToken))),
+  );
+  const isCurrentGrant = Effect.fn("SharedMcpOAuth.isCurrentGrant")(function* (
+    target: SharedMcpOAuthTarget,
+    id: string,
+    grantId: string,
+  ) {
+    const { envelope } = yield* checkedRead(target, id);
+    // Refresh keeps the consent identity; a disconnect or another consent removes it.
+    return (
+      envelope?.completedAttemptId === grantId &&
+      (envelope.state === "connected" || envelope.state === "refreshing")
+    );
+  });
+  return SharedMcpOAuth.of({
+    status,
+    start,
+    complete,
+    cancel,
+    disconnect,
+    resolve,
+    resolveGrant,
+    isCurrentGrant,
+  });
 });
 export const layer = Layer.effect(SharedMcpOAuth, make);

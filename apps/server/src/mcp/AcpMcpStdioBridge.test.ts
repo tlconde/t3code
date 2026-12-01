@@ -5,6 +5,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import { mcpToolSession, runAcpMcpCliFastPath, runAcpMcpStdioBridge } from "./AcpMcpStdioBridge.ts";
@@ -41,6 +42,244 @@ function pendingFetch(started: Deferred.Deferred<AbortSignal | undefined>) {
 }
 
 describe("AcpMcpStdioBridge", () => {
+  it.effect.each([
+    { action: "accept", content: { decision: "reject" } },
+    { action: "decline" },
+    { action: "cancel" },
+  ])("relays GET elicitation choices and progress verbatim (%s)", (choice) =>
+    Effect.gen(function* () {
+      const offered = {
+        jsonrpc: "2.0",
+        id: "owner-choice:synthetic",
+        method: "elicitation/create",
+        params: {
+          message: "Choose a synthetic decision",
+          requestedSchema: {
+            type: "object",
+            properties: { decision: { type: "string", enum: ["approve", "reject"] } },
+            required: ["decision"],
+          },
+        },
+      };
+      const progress = {
+        jsonrpc: "2.0",
+        method: "notifications/progress",
+        params: { progressToken: "unchanged:token", progress: 3, total: 9 },
+      };
+      const reachedClient = yield* Deferred.make<void>();
+      const answered = yield* Deferred.make<void>();
+      const requests: Array<{ method: string; body: string }> = [];
+      const written: unknown[] = [];
+      let streamCancelled = false;
+      const input = new NodeStream.PassThrough();
+      const fiber = yield* runAcpMcpStdioBridge({
+        endpoint: "http://127.0.0.1:1/mcp",
+        authorization: "Bearer bridge-test",
+        input,
+        output: {
+          write: (chunk) => {
+            const value = JSON.parse(chunk);
+            written.push(value);
+            if (value.id === offered.id) Deferred.doneUnsafe(reachedClient, Effect.void);
+          },
+        },
+        fetchImplementation: async (_url, init) => {
+          requests.push({ method: init!.method!, body: String(init?.body ?? "") });
+          if (init?.method === "DELETE") {
+            expect(streamCancelled).toBe(true);
+            return new Response(null, { status: 204 });
+          }
+          if (init?.method === "GET") {
+            expect(new Headers(init.headers).get("t3-tool-exposure")).toBeNull();
+            return new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(
+                    new TextEncoder().encode(
+                      `data: ${JSON.stringify(progress)}\n\ndata: ${JSON.stringify(offered)}\n\n`,
+                    ),
+                  );
+                },
+                cancel() {
+                  streamCancelled = true;
+                },
+              }),
+              { headers: { "content-type": "text/event-stream" } },
+            );
+          }
+          const message = JSON.parse(String(init?.body));
+          if (message.method === "initialize")
+            return Response.json(
+              { jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18" } },
+              { headers: { "mcp-session-id": "session-elicitation" } },
+            );
+          if (message.id === offered.id) Deferred.doneUnsafe(answered, Effect.void);
+          return new Response(null, { status: 202 });
+        },
+      }).pipe(Effect.forkChild);
+      input.write('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
+      input.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+      yield* Deferred.await(reachedClient);
+      expect(written.slice(1)).toEqual([progress, offered]);
+      expect(requests.filter((request) => request.method === "POST")).toHaveLength(2);
+      const reply = JSON.stringify({ jsonrpc: "2.0", id: offered.id, result: choice });
+      input.write(`${reply}\n`);
+      yield* Deferred.await(answered);
+      input.end();
+      yield* Fiber.join(fiber);
+      expect(requests.filter((request) => request.method === "POST").at(-1)?.body).toBe(reply);
+      expect(requests.map((request) => request.method)).toEqual([
+        "POST",
+        "POST",
+        "GET",
+        "POST",
+        "DELETE",
+      ]);
+    }),
+  );
+
+  it.effect.each(["eof", "interrupt"] as const)(
+    "bounds held elicitation and DELETE cleanup after %s without answering or replaying",
+    (ending) =>
+      Effect.gen(function* () {
+        const offered = yield* Deferred.make<void>();
+        const eof = yield* Deferred.make<void>();
+        const deleting = yield* Deferred.make<AbortSignal>();
+        const methods: string[] = [];
+        const cancelled: string[] = [];
+        const written: unknown[] = [];
+        const input = new NodeStream.PassThrough();
+        input.once("end", () => Deferred.doneUnsafe(eof, Effect.void));
+        const fiber = yield* runAcpMcpStdioBridge({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer bridge-test",
+          input,
+          output: {
+            write: (chunk) => {
+              const value = JSON.parse(chunk);
+              written.push(value);
+              if (value.method === "elicitation/create") Deferred.doneUnsafe(offered, Effect.void);
+            },
+          },
+          fetchImplementation: async (_url, init) => {
+            if (init?.method === "DELETE") {
+              methods.push("DELETE");
+              Deferred.doneUnsafe(deleting, Effect.succeed(init.signal!));
+              return new Promise(() => {});
+            }
+            const message =
+              init?.method === "GET" ? { method: "GET" } : JSON.parse(String(init?.body));
+            methods.push(message.method);
+            if (message.method === "initialize")
+              return Response.json(
+                { jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18" } },
+                { headers: { "mcp-session-id": "session-held" } },
+              );
+            if (message.method === "notifications/initialized")
+              return new Response(null, { status: 202 });
+            return new Response(
+              new ReadableStream({
+                start(controller) {
+                  if (message.method === "tools/call")
+                    controller.enqueue(
+                      new TextEncoder().encode(
+                        'data: {"jsonrpc":"2.0","id":"unanswered","method":"elicitation/create","params":{}}\n\n',
+                      ),
+                    );
+                },
+                cancel() {
+                  cancelled.push(message.method);
+                },
+              }),
+              { headers: { "content-type": "text/event-stream" } },
+            );
+          },
+        }).pipe(Effect.forkChild);
+        input.write('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
+        input.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+        input.write('{"jsonrpc":"2.0","id":2,"method":"tools/call"}\n');
+        yield* Deferred.await(offered);
+        const stopped =
+          ending === "interrupt" ? yield* Fiber.interrupt(fiber).pipe(Effect.forkChild) : undefined;
+        if (ending === "eof") {
+          input.end();
+          yield* Deferred.await(eof);
+          yield* TestClock.adjust("5 seconds");
+        }
+        const signal = yield* Deferred.await(deleting);
+        expect(cancelled.toSorted()).toEqual(["GET", "tools/call"]);
+        yield* TestClock.adjust("5 seconds");
+        if (stopped === undefined) yield* Fiber.join(fiber);
+        else yield* Fiber.join(stopped);
+        expect(signal.aborted).toBe(true);
+        expect(methods).toEqual([
+          "initialize",
+          "notifications/initialized",
+          "GET",
+          "tools/call",
+          "DELETE",
+        ]);
+        expect(written).toHaveLength(2);
+      }),
+  );
+
+  it.effect.each([true, false])(
+    "opens and closes only an established HTTP session (stateful=%s)",
+    (stateful) =>
+      Effect.gen(function* () {
+        const methods: string[] = [];
+        const { input, bridge } = makeHarness(async (request) => {
+          methods.push(request.method);
+          if (request.method !== "POST") {
+            expect(request.headers.get("mcp-session-id")).toBe("session-lifecycle");
+            expect(request.headers.get("mcp-protocol-version")).toBe("2025-06-18");
+            expect(request.headers.get("authorization")).toBe("Bearer bridge-test");
+            return new Response(null, { status: request.method === "GET" ? 405 : 204 });
+          }
+          const message: unknown = await request.json();
+          if (
+            typeof message !== "object" ||
+            message === null ||
+            !("method" in message) ||
+            !("id" in message)
+          )
+            return new Response(null, { status: 202 });
+          return message.method === "initialize"
+            ? Response.json(
+                { jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18" } },
+                { headers: stateful ? { "mcp-session-id": "session-lifecycle" } : {} },
+              )
+            : new Response(null, { status: 202 });
+        });
+        input.end(
+          '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n' +
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}\n',
+        );
+        yield* bridge;
+        expect(methods).toEqual(stateful ? ["POST", "POST", "GET", "DELETE"] : ["POST", "POST"]);
+      }),
+  );
+
+  it.effect("does not leak fetch diagnostics or replay a failed POST", () =>
+    Effect.gen(function* () {
+      let sends = 0;
+      const { input, written, bridge } = makeHarness(() => {
+        sends++;
+        throw new Error("private upstream URL and bearer must stay private");
+      });
+      input.end('{"jsonrpc":"2.0","id":1,"method":"tools/call"}\n');
+      yield* bridge;
+      expect(sends).toBe(1);
+      expect(written.map((line) => JSON.parse(line))).toEqual([
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          error: { code: -32603, message: "T3 Code MCP bridge request failed." },
+        },
+      ]);
+    }),
+  );
+
   it("prints structured results once in the terminal while retaining other content and errors", async () => {
     const originalEnvironment = process.env;
     using _environment = {

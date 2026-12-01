@@ -156,6 +156,32 @@ describe("workspace page preview responses", () => {
 });
 
 describe("browser API CORS", () => {
+  it.each(["/mcp", "/mcp/shared/synthetic"] as const)(
+    "does not grant browser CORS to %s",
+    async (path) => {
+      const routes = HttpRouter.add("*", path, HttpServerResponse.empty({ status: 403 }));
+      const { handler, dispose } = HttpRouter.toWebHandler(
+        Layer.merge(routes, ServerHttp.layerBrowserApiCors).pipe(
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "http-mcp-cors-test-" })),
+          Layer.provide(NodeServices.layer),
+        ),
+        { disableLogger: true },
+      );
+      try {
+        const response = await handler(
+          new Request(`https://backend.example${path}`, {
+            method: "OPTIONS",
+            headers: { origin: "https://browser.example", "access-control-request-method": "POST" },
+          }),
+        );
+        expect(response.status).toBe(403);
+        expect(response.headers.get("access-control-allow-origin")).toBeNull();
+      } finally {
+        await dispose();
+      }
+    },
+  );
+
   it("accepts protocol negotiation with authenticated browser headers", async () => {
     const layerRoute = Layer.effectDiscard(
       Effect.gen(function* () {

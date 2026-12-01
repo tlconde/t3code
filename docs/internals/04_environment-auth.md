@@ -59,6 +59,16 @@ model.
   picks its own modes, so only a caller at the broadest mode a thread may run in here (full access,
   or an administrator's ceiling below it) can start or change runs, change what workflows store, or
   read webhook paths. Narrower callers can still read runs.
+- **Shared MCP OAuth stays in the server.** Managed servers reach provider processes through
+  the existing stdio bridge and a thread-credential-only `/mcp/shared/` route. Each request
+  rechecks the live thread's owner, project and enabled connection, then resolves the current
+  grant. Initialization and idle event streams do not require an active run: the provider
+  manager's credential reservation and revocation own their lifetime. Browser and outside-MCP
+  sessions cannot use this route. Upstream session ids are private and scoped to the provider
+  credential, connection and consent generation; refreshing a grant keeps that generation,
+  whereas disconnecting and signing in again does not. Requests already sent may finish, but
+  a late initialization cannot publish a session after its authority changes. Tool calls are
+  never replayed after an upstream refusal or transport failure.
 - **A project's worktree layout commands run only as a person approved them.** The commands come
   from the project folder's `t3.json` and run as the server's OS user, so each runs only after a
   client session holding `terminal:operate` approved its exact text for that project.

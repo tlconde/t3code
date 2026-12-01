@@ -15,7 +15,6 @@ import {
   OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
   type ProviderDriverKind,
-  type ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
   type RunId,
@@ -63,6 +62,8 @@ import {
   type McpProviderSessionTools,
 } from "@t3tools/provider-core/server/mcpSession";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import * as NodePath from "@effect/platform-node/NodePath";
 import { agentTools, resolveAgentTools } from "../mcp/resolveAgentTools.ts";
 import { resolveSharedMcpOAuth } from "../mcp/resolveSharedMcpOAuth.ts";
 import * as SharedMcpOAuth from "../mcpApps/SharedMcpOAuth.ts";
@@ -505,6 +506,7 @@ export const layerWithOptions = (
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
       const sharedMcpOAuth = yield* Effect.serviceOption(SharedMcpOAuth.SharedMcpOAuth);
+      const selfInvocation = yield* resolveSelfInvocation().pipe(Effect.provide(NodePath.layer));
       const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
       const withEnvironmentReferences = Effect.fn(
         "ProviderSessionManagerV2.withEnvironmentReferences",
@@ -559,7 +561,6 @@ export const layerWithOptions = (
           );
       const prepareTools = Effect.fn("ProviderSessionManagerV2.prepareTools")(function* (
         threadId: ThreadId,
-        projectId: ProjectId | null,
         tools: McpProviderSessionTools,
       ) {
         // A stored grant belongs to its literal resource, never an environment-expanded URL.
@@ -575,11 +576,7 @@ export const layerWithOptions = (
           tools.disabledSkills,
         );
         const expanded = yield* withEnvironmentReferences(threadId, fixedResources);
-        return yield* resolveSharedMcpOAuth(
-          expanded,
-          projectId,
-          Option.isSome(sharedMcpOAuth) ? sharedMcpOAuth.value.resolve : undefined,
-        );
+        return expanded;
       });
       const agentAccessSettings = Effect.fn("ProviderSessionManagerV2.agentAccessSettings")(
         function* (threadId: ThreadId) {
@@ -613,7 +610,6 @@ export const layerWithOptions = (
                   // Project tool settings are keyed by id, so they apply without the project.
                   tools: yield* prepareTools(
                     threadId,
-                    thread.projectId,
                     resolveAgentTools(settings, thread.projectId, thread.toolOverrides),
                   ),
                 };
@@ -624,7 +620,6 @@ export const layerWithOptions = (
               device: settings.enableDeviceSupport && effective.enableAgentDeviceAccess,
               tools: yield* prepareTools(
                 threadId,
-                thread.projectId,
                 resolveAgentTools(settings, thread.projectId, thread.toolOverrides),
               ),
             };
@@ -790,7 +785,14 @@ export const layerWithOptions = (
                   ) {
                     // The credential stays; the user's tools are re-read on
                     // every prepare so a reopened process picks up an edit.
-                    yield* mcpSessions.set({ ...existing, tools });
+                    yield* mcpSessions.set({
+                      ...existing,
+                      tools: resolveSharedMcpOAuth(
+                        tools,
+                        Option.isSome(sharedMcpOAuth) ? existing : undefined,
+                        selfInvocation,
+                      ),
+                    });
                     return { mcpCredentialId: existing.providerSessionId, issued: false };
                   }
                   dropMcpCredentialReservation(threadId, existing.providerSessionId);
@@ -805,7 +807,11 @@ export const layerWithOptions = (
                 });
                 yield* mcpSessions.set({
                   ...credential.config,
-                  tools,
+                  tools: resolveSharedMcpOAuth(
+                    tools,
+                    Option.isSome(sharedMcpOAuth) ? credential.config : undefined,
+                    selfInvocation,
+                  ),
                   hasPendingWake: projectionStore
                     .getThreadRecords(threadId, ["runs", "subagents"])
                     .pipe(
