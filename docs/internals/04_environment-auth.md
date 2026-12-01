@@ -66,9 +66,14 @@ model.
   manager's credential reservation and revocation own their lifetime. Browser and outside-MCP
   sessions cannot use this route. Upstream session ids are private and scoped to the provider
   credential, connection and consent generation; refreshing a grant keeps that generation,
-  whereas disconnecting and signing in again does not. Requests already sent may finish, but
-  a late initialization cannot publish a session after its authority changes. Tool calls are
-  never replayed after an upstream refusal or transport failure.
+  whereas disconnecting and signing in again does not. Committed settings snapshots and
+  authorization-changing application events revoke retained streams, including idle GETs.
+  Every upstream response chunk also rechecks authority without renewing the provider's idle
+  credential lifetime. Failed lifecycle watchers close the proxy. A late initialization cannot
+  publish a session after authority changes. Already-sent tools can have unknown outcomes;
+  they are never replayed after refusal, cancellation or transport failure. Foreign tools keep
+  their native provider's approval policy and upstream authorization; first-party T3 tool access
+  declarations do not classify arbitrary foreign tools.
 - **A project's worktree layout commands run only as a person approved them.** The commands come
   from the project folder's `t3.json` and run as the server's OS user, so each runs only after a
   client session holding `terminal:operate` approved its exact text for that project.

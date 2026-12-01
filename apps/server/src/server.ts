@@ -98,6 +98,7 @@ import * as ProjectSettingsOverrideSweep from "./provider/ProjectSettingsOverrid
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as SharedMcpProxy from "./mcp/SharedMcpProxy.ts";
+import * as SharedMcpProxyLifecycle from "./mcp/SharedMcpProxyLifecycle.ts";
 import * as PeerForwarding from "./peer/PeerForwarding.ts";
 import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
@@ -948,7 +949,7 @@ const layerMakeRoutes = Layer.mergeAll(
     Ws.layer,
     speechStreamRouteLayer,
   ),
-  SharedMcpProxy.routeLayer.pipe(
+  Layer.merge(SharedMcpProxy.routeLayer, SharedMcpProxyLifecycle.layer).pipe(
     Layer.provide(SharedMcpProxy.layer),
     Layer.provide(ProjectionStoreV2.layer),
   ),

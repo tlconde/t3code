@@ -14,7 +14,10 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import { base64UrlEncode } from "../auth/utils.ts";
 import * as Semaphore from "effect/Semaphore";
 import { z } from "zod";
@@ -51,6 +54,8 @@ interface Pending {
 export class SharedMcpOAuth extends Context.Service<
   SharedMcpOAuth,
   {
+    /** Authorization may have changed: a committed write or a refresh lifecycle ending. */
+    readonly subscribeChanges: Effect.Effect<Stream.Stream<string>, never, Scope.Scope>;
     readonly status: (
       target: SharedMcpOAuthTarget,
     ) => Effect.Effect<SharedMcpOAuthStatus, SharedMcpOAuthError>;
@@ -93,6 +98,9 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const identity = yield* ServerEnvironment.ServerEnvironmentIdentity;
   const environmentId = yield* identity.getEnvironmentId;
+  const changes = yield* PubSub.unbounded<string>();
+  yield* Effect.addFinalizer(() => PubSub.shutdown(changes));
+  const activeRefreshes = new Set<string>();
   const pending = new Map<string, Pending>();
   const locks = new Map<string, Semaphore.Semaphore>();
   const withLock = <A, E, R>(id: string, operation: Effect.Effect<A, E, R>) =>
@@ -121,7 +129,12 @@ const make = Effect.gen(function* () {
   const write = Effect.fn("SharedMcpOAuth.write")((envelope: Envelope) =>
     secrets
       .set(key(envelope.connectionId), new TextEncoder().encode(JSON.stringify(envelope)))
-      .pipe(Effect.mapError(() => new SharedMcpOAuthError({ reason: "storage" }))),
+      .pipe(
+        Effect.mapError(() => new SharedMcpOAuthError({ reason: "storage" })),
+        Effect.andThen(PubSub.publish(changes, envelope.connectionId)),
+        Effect.asVoid,
+        Effect.uninterruptible,
+      ),
   );
   const definition = Effect.fn("SharedMcpOAuth.definition")(function* (
     target: SharedMcpOAuthTarget,
@@ -379,6 +392,8 @@ const make = Effect.gen(function* () {
             envelope.completedAttemptId === undefined
           )
             return Option.none<{ readonly accessToken: string; readonly grantId: string }>();
+          const { binding, completedAttemptId: grantId } = envelope;
+          const refreshToken = envelope.tokens.refresh_token;
           const now = yield* Clock.currentTimeMillis;
           if (envelope.expiresAt === null || envelope.expiresAt > now + 30_000)
             return Option.some({
@@ -387,18 +402,37 @@ const make = Effect.gen(function* () {
             });
           const { tokens: _tokens, ...withoutTokens } = envelope;
           const uncertain: Envelope = { ...withoutTokens, state: "refreshing", expiresAt: null };
-          yield* write(uncertain);
-          if (envelope.tokens.refresh_token === undefined)
-            return Option.none<{ readonly accessToken: string; readonly grantId: string }>();
-          const tokens = yield* protocol
-            .refresh(envelope.binding, envelope.tokens.refresh_token)
-            .pipe(Effect.orElseSucceed(() => undefined));
-          if (tokens === undefined)
-            return Option.none<{ readonly accessToken: string; readonly grantId: string }>();
-          const saved = yield* saveTokens(target, envelope, envelope.binding, tokens);
-          return Option.some({
-            accessToken: saved.tokens!.access_token,
-            grantId: envelope.completedAttemptId,
+          return yield* Effect.uninterruptibleMask((restore) => {
+            let marked = false;
+            let saved = false;
+            activeRefreshes.add(id);
+            return Effect.gen(function* () {
+              yield* write(uncertain);
+              marked = true;
+              if (refreshToken === undefined)
+                return Option.none<{ readonly accessToken: string; readonly grantId: string }>();
+              const tokens = yield* restore(protocol.refresh(binding, refreshToken)).pipe(
+                Effect.orElseSucceed(() => undefined),
+              );
+              if (tokens === undefined)
+                return Option.none<{ readonly accessToken: string; readonly grantId: string }>();
+              const next = yield* saveTokens(target, envelope, binding, tokens);
+              saved = true;
+              return Option.some({
+                accessToken: next.tokens!.access_token,
+                grantId,
+              });
+            }).pipe(
+              Effect.ensuring(
+                Effect.gen(function* () {
+                  activeRefreshes.delete(id);
+                  if (marked && !saved)
+                    yield* write({ ...uncertain, state: "reauth_required" }).pipe(Effect.ignore);
+                  // Even failed persistence ends the in-process grant. Wake idle streams too.
+                  yield* PubSub.publish(changes, id);
+                }),
+              ),
+            );
           });
         }),
       ),
@@ -415,10 +449,12 @@ const make = Effect.gen(function* () {
     // Refresh keeps the consent identity; a disconnect or another consent removes it.
     return (
       envelope?.completedAttemptId === grantId &&
-      (envelope.state === "connected" || envelope.state === "refreshing")
+      (envelope.state === "connected" ||
+        (envelope.state === "refreshing" && activeRefreshes.has(id)))
     );
   });
   return SharedMcpOAuth.of({
+    subscribeChanges: PubSub.subscribe(changes).pipe(Effect.map(Stream.fromSubscription)),
     status,
     start,
     complete,

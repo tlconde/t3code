@@ -10,10 +10,14 @@ import {
   type SharedMcpOAuthTarget,
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Config from "../config.ts";
 import * as Environment from "../environment/ServerEnvironment.ts";
@@ -100,8 +104,8 @@ const fixture = Effect.gen(function* () {
         };
       }),
   });
-  const create = Effect.service(Shared.SharedMcpOAuth).pipe(
-    Effect.provide(Shared.layer),
+  const create = Layer.build(Shared.layer).pipe(
+    Effect.map((context) => Context.get(context, Shared.SharedMcpOAuth)),
     Effect.provideService(Protocol.SharedMcpOAuthProtocol, protocol),
   );
   const service = yield* create;
@@ -145,6 +149,184 @@ const fixture = Effect.gen(function* () {
     refreshEntered,
   };
 });
+
+it.effect.each(["refused", "missing", "interrupted"] as const)(
+  "terminal refresh %s ends the grant without replaying",
+  (ending) =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const connected = yield* f.connect();
+      const store = yield* Secrets.ServerSecretStore;
+      const key = `mcp-oauth-${connected.connectionId}`;
+      if (ending === "missing") {
+        const envelope = JSON.parse(
+          new TextDecoder().decode(Option.getOrThrow(yield* store.get(key))),
+        );
+        delete envelope.tokens.refresh_token;
+        yield* store.set(key, new TextEncoder().encode(JSON.stringify(envelope)));
+      }
+      yield* TestClock.adjust("100 seconds");
+      if (ending === "interrupted") {
+        f.blockRefresh(Effect.never);
+        const refreshing = yield* f.service
+          .resolve(target, connected.connectionId)
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(f.refreshEntered);
+        assert.isTrue(
+          yield* f.service.isCurrentGrant(target, connected.connectionId, connected.attemptId),
+        );
+        yield* Fiber.interrupt(refreshing);
+      } else {
+        if (ending === "refused") f.refuseRefresh();
+        assert.isTrue(Option.isNone(yield* f.service.resolve(target, connected.connectionId)));
+      }
+      assert.isFalse(
+        yield* f.service.isCurrentGrant(target, connected.connectionId, connected.attemptId),
+      );
+      const envelope = JSON.parse(
+        new TextDecoder().decode(Option.getOrThrow(yield* store.get(key))),
+      );
+      assert.equal(envelope.state, "reauth_required");
+      assert.notProperty(envelope, "tokens");
+      const fresh = yield* f.create;
+      assert.isFalse(
+        yield* fresh.isCurrentGrant(target, connected.connectionId, connected.attemptId),
+      );
+      assert.isTrue(Option.isNone(yield* fresh.resolve(target, connected.connectionId)));
+      assert.equal(f.counts().refreshes, ending === "missing" ? 0 : 1);
+    }).pipe(Effect.provide(base)),
+);
+
+it.effect("connection changes are delivered only after the envelope write commits", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const connected = yield* f.connect();
+    const store = yield* Secrets.ServerSecretStore;
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const service = yield* f.create.pipe(
+      Effect.provideService(Secrets.ServerSecretStore, {
+        ...store,
+        set: (name, value) =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.andThen(store.set(name, value)),
+          ),
+      }),
+    );
+    const events: string[] = [];
+    const changes = yield* service.subscribeChanges;
+    const changed = yield* changes.pipe(
+      Stream.take(1),
+      Stream.runForEach((id) =>
+        Effect.sync(() => {
+          events.push(id);
+        }),
+      ),
+      Effect.forkChild,
+    );
+    const disconnecting = yield* service.disconnect(connected).pipe(Effect.forkChild);
+    yield* Deferred.await(entered);
+    assert.deepEqual(events, []);
+    assert.isTrue(
+      yield* service.isCurrentGrant(target, connected.connectionId, connected.attemptId),
+    );
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(disconnecting);
+    yield* Fiber.join(changed);
+    assert.deepEqual(events, [connected.connectionId]);
+    assert.isFalse(
+      yield* service.isCurrentGrant(target, connected.connectionId, connected.attemptId),
+    );
+  }).pipe(Effect.provide(base)),
+);
+
+it.effect("closing the OAuth owner ends its change subscriptions", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const scope = yield* Scope.make();
+    const service = yield* f.create.pipe(Effect.provideService(Scope.Scope, scope));
+    const changes = yield* service.subscribeChanges;
+    const listener = yield* changes.pipe(Stream.runCollect, Effect.forkChild);
+    yield* Scope.close(scope, Exit.void);
+    const result = yield* Fiber.join(listener);
+    assert.deepEqual(result, []);
+  }).pipe(Effect.provide(base)),
+);
+
+it.effect.each(["refused", "interrupted", "save_failed"] as const)(
+  "refresh %s wakes subscribers and fails closed even when terminal persistence fails",
+  (ending) =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const connected = yield* f.connect();
+      const store = yield* Secrets.ServerSecretStore;
+      const service = yield* f.create.pipe(
+        Effect.provideService(Secrets.ServerSecretStore, {
+          ...store,
+          set: (name, value) => {
+            const envelope = JSON.parse(new TextDecoder().decode(value));
+            return envelope.state === "reauth_required" ||
+              (ending === "save_failed" && envelope.tokens?.access_token === "synthetic-rotated")
+              ? Effect.fail(
+                  new Secrets.SecretStorePersistError({
+                    resource: "synthetic-terminal",
+                    cause: new Error("Synthetic storage refusal"),
+                  }),
+                )
+              : store.set(name, value);
+          },
+        }),
+      );
+      const markerSeen = yield* Deferred.make<void>();
+      const events: string[] = [];
+      const stream = yield* service.subscribeChanges;
+      const watched = yield* stream.pipe(
+        Stream.take(2),
+        Stream.runForEach((id) =>
+          Effect.sync(() => {
+            events.push(id);
+          }).pipe(Effect.andThen(Deferred.succeed(markerSeen, undefined))),
+        ),
+        Effect.forkChild,
+      );
+      const release = yield* Deferred.make<void>();
+      f.blockRefresh(Deferred.await(release));
+      if (ending === "refused") f.refuseRefresh();
+      yield* TestClock.adjust("100 seconds");
+      const refreshing = yield* service
+        .resolve(target, connected.connectionId)
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(f.refreshEntered);
+      yield* Deferred.await(markerSeen);
+      assert.isTrue(
+        yield* service.isCurrentGrant(target, connected.connectionId, connected.attemptId),
+      );
+      if (ending === "interrupted") yield* Fiber.interrupt(refreshing);
+      else {
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.await(refreshing);
+      }
+      yield* Fiber.join(watched);
+      assert.deepEqual(events, [connected.connectionId, connected.connectionId]);
+      const envelope = JSON.parse(
+        new TextDecoder().decode(
+          Option.getOrThrow(yield* store.get(`mcp-oauth-${connected.connectionId}`)),
+        ),
+      );
+      assert.equal(envelope.state, "refreshing");
+      assert.notProperty(envelope, "tokens");
+      assert.isFalse(
+        yield* service.isCurrentGrant(target, connected.connectionId, connected.attemptId),
+      );
+      const fresh = yield* f.create;
+      assert.isFalse(
+        yield* fresh.isCurrentGrant(target, connected.connectionId, connected.attemptId),
+      );
+      assert.isTrue(Option.isNone(yield* fresh.resolve(target, connected.connectionId)));
+      assert.equal(f.counts().refreshes, 1);
+    }).pipe(Effect.provide(base)),
+);
 
 it.effect(
   "one consent survives new service instances and never exposes tokens in public status",
@@ -609,8 +791,8 @@ it.effect(
       const shell = liveThreadShell(ThreadId.make("synthetic-refresh-thread"));
       const thread = idleThreadProjection(shell).thread;
       const sent: Array<{ authorization: string | undefined; session: string | undefined }> = [];
-      const proxy = yield* Proxy.SharedMcpProxy.pipe(
-        Effect.provide(
+      const proxy = Context.get(
+        yield* Layer.build(
           Proxy.layer.pipe(
             Layer.provide(
               Layer.mergeAll(
@@ -675,6 +857,7 @@ it.effect(
             ),
           ),
         ),
+        Proxy.SharedMcpProxy,
       );
       const request = (session?: string) =>
         HttpServerRequest.fromWeb(

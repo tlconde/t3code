@@ -6,6 +6,7 @@ import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts"
 import * as Effect from "effect/Effect";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -260,4 +261,46 @@ it.effect.each(["provider-session", "thread", "all"] as const)(
       yield* registry.touch(threadId);
       expect(yield* registry.resolve(token)).toBeUndefined();
     }),
+);
+
+it.effect("stream validation never extends credential idle lifetime", () =>
+  Effect.gen(function* () {
+    let timestamp = 1000;
+    const registry = yield* makeRegistry(() => timestamp);
+    const issued = yield* registry.issue({
+      threadId: ThreadId.make("stream-thread"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+    });
+    const token = issued.config.authorizationHeader.replace(/^Bearer\s+/, "");
+    timestamp += 90;
+    expect(yield* registry.resolve(token, { touch: false })).toBeDefined();
+    timestamp += 11;
+    expect(yield* registry.resolve(token, { touch: false })).toBeUndefined();
+  }),
+);
+
+it.effect("subscriptions retain revocation and expiry edges before consumption", () =>
+  Effect.gen(function* () {
+    let timestamp = 1000;
+    const registry = yield* makeRegistry(() => timestamp);
+    const changes = yield* registry.subscribeChanges;
+    const first = yield* registry.issue({
+      threadId: ThreadId.make("stream-thread"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+    });
+    yield* registry.revokeProviderSession(first.config.providerSessionId);
+    const second = yield* registry.issue({
+      threadId: ThreadId.make("stream-thread"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+    });
+    timestamp += 101;
+    expect(
+      yield* registry.resolve(second.config.authorizationHeader.replace(/^Bearer\s+/, ""), {
+        touch: false,
+      }),
+    ).toBeUndefined();
+    yield* registry.revokeThread(ThreadId.make("stream-thread"));
+    yield* registry.revokeAll;
+    expect(yield* Stream.runCollect(changes.pipe(Stream.take(4)))).toHaveLength(4);
+  }).pipe(Effect.scoped),
 );

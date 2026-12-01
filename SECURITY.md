@@ -42,7 +42,11 @@ Managed shared-MCP connections do not give provider processes upstream OAuth tok
 Their stdio bridges use the existing thread credential on `/mcp/shared/`, where the
 server rechecks the current selected connection and resolves its grant per request.
 Browser sessions and outside MCP clients cannot use this route. Disconnecting or
-replacing the connection refuses later requests; already-forwarded work is not rolled back.
+replacing the connection refuses later requests and closes retained response streams. The proxy
+checks authority before forwarding each response chunk and subscribes to committed connection,
+thread, project and credential changes to cancel idle streams. Already-forwarded work is not
+rolled back and its outcome may be unknown. Native provider approval policies still govern these
+foreign tools; T3's per-tool access declarations govern its own first-party tools.
 
 ## A real finding crosses one of these
 

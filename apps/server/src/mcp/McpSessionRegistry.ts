@@ -5,6 +5,9 @@ import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
@@ -28,9 +31,15 @@ export interface McpIssuedCredential {
 }
 
 export interface McpSessionRegistryShape {
+  readonly subscribeChanges: Effect.Effect<
+    Stream.Stream<ReadonlyArray<string>>,
+    never,
+    Scope.Scope
+  >;
   readonly issue: (request: McpCredentialRequest) => Effect.Effect<McpIssuedCredential>;
   readonly resolve: (
     rawToken: string,
+    options?: { readonly touch: boolean },
   ) => Effect.Effect<McpInvocationContext.McpThreadInvocationScope | undefined>;
   readonly touch: (threadId: ThreadId) => Effect.Effect<void>;
   readonly revokeProviderSession: (providerSessionId: string) => Effect.Effect<void>;
@@ -90,6 +99,7 @@ const getHttpMcpEndpointHost = (address: NetAddress.IpAddress): string =>
 
 const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   options: McpSessionRegistryOptions = {},
+  ownerScope?: Scope.Scope,
 ) {
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
@@ -97,6 +107,10 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   const environmentId = yield* environment.getEnvironmentId;
   const httpServer = yield* HttpServer.HttpServer;
   const state = yield* SynchronizedRef.make<RegistryState>({ records: new Map() });
+  const changes = yield* PubSub.unbounded<ReadonlyArray<string>>();
+  if (ownerScope !== undefined) yield* Scope.addFinalizer(ownerScope, PubSub.shutdown(changes));
+  const changed = (owners: ReadonlyArray<string>) =>
+    PubSub.publish(changes, owners).pipe(Effect.asVoid);
   const { now } = options;
   const currentAliveMark: Effect.Effect<AliveMark> = now
     ? Effect.sync(() => {
@@ -167,22 +181,29 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
 
   const resolve: McpSessionRegistryShape["resolve"] = Effect.fn("McpSessionRegistry.resolve", {
     attributes: routineSpan,
-  })(function* (rawToken) {
+  })(function* (rawToken, options) {
     if (rawToken.length === 0) return undefined;
     const tokenHash = yield* hashToken(rawToken);
     const alive = yield* currentAliveMark;
-    return yield* SynchronizedRef.modify(state, ({ records }) => {
+    let expired: string | undefined;
+    const result = yield* SynchronizedRef.modify(state, ({ records }) => {
       const record = records.get(tokenHash);
       if (!record || record.expired) return [undefined, { records }] as const;
       if (idleMs(record.lastAlive, alive) > livenessWindowMs) {
+        expired = record.scope.thread.providerSessionId;
         const next = new Map(records);
         next.set(tokenHash, { ...record, expired: true });
         return [undefined, { records: next }] as const;
       }
+      if (options?.touch === false) return [record.scope, { records }] as const;
       const next = new Map(records);
       next.set(tokenHash, { ...record, lastAlive: alive });
       return [record.scope, { records: next }] as const;
-    });
+    }).pipe(
+      Effect.tap(() => (expired === undefined ? Effect.void : changed([expired]))),
+      Effect.uninterruptible,
+    );
+    return result;
   });
 
   const touch: McpSessionRegistryShape["touch"] = Effect.fn("McpSessionRegistry.touch")(
@@ -201,11 +222,18 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   );
 
   const revokeWhere = (predicate: (record: CredentialRecord) => boolean) =>
-    SynchronizedRef.update(state, ({ records }) => ({
-      records: new Map(Array.from(records).filter(([, record]) => !predicate(record))),
-    }));
+    SynchronizedRef.modify(state, ({ records }) => {
+      const owners: string[] = [];
+      const retained = new Map<string, CredentialRecord>();
+      for (const [hash, record] of records) {
+        if (predicate(record)) owners.push(record.scope.thread.providerSessionId);
+        else retained.set(hash, record);
+      }
+      return [owners, { records: retained }] as const;
+    }).pipe(Effect.flatMap(changed), Effect.uninterruptible);
 
   return McpSessionRegistry.of({
+    subscribeChanges: PubSub.subscribe(changes).pipe(Effect.map(Stream.fromSubscription)),
     issue,
     resolve,
     touch,
@@ -217,14 +245,15 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
     revokeThread: Effect.fn("McpSessionRegistry.revokeThread")(function* (threadId) {
       yield* revokeWhere((record) => record.scope.thread.threadId === threadId);
     }),
-    revokeAll: SynchronizedRef.set(state, { records: new Map() }),
+    revokeAll: revokeWhere(() => true),
   });
 });
 
 let activeMcpSessionRegistry: McpSessionRegistryShape | undefined;
 
 const make = Effect.acquireRelease(
-  makeWithOptions().pipe(
+  Scope.Scope.pipe(
+    Effect.flatMap((scope) => makeWithOptions({}, scope)),
     Effect.tap((registry) =>
       Effect.sync(() => {
         activeMcpSessionRegistry = registry;
